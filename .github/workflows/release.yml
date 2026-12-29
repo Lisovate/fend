@@ -1,13 +1,21 @@
 name: Release
 
-# Triggered on annotated tag push (e.g., v0.1.0-alpha.1).
-# Builds signed/notarized macOS arm64 + Linux x64 binaries, then publishes the
-# macOS and root npm packages with Sigstore provenance and creates a GitHub
-# release.
+# Triggered on annotated tag push (e.g., v0.1.0-alpha.1). In order:
+#
+#   1. check-version              tag, package versions and npm dist-tag
+#   2. build-runtime-darwin-arm64 guest runtime bundle for macOS
+#      build-linux-x64            Linux x64 binaries
+#   3. build-darwin-arm64         signed + notarized macOS binary, with the
+#                                 runtime bundle's URL and SHA256 baked in
+#   4. github-release             GitHub release with the bundle and binaries
+#   5. publish-npm                macOS and root npm packages
+#
+# npm goes last: the macOS binary downloads the runtime bundle from the GitHub
+# release on first run, so the release must exist before anyone can install.
 #
 # Linux npm publishing is PAUSED: @fendsh/cli-linux-x64 does not work without
-# a prebuilt runtime bundle. The Linux binaries are still built and kept as a
-# workflow artifact. npm skips the missing optional dependency on install.
+# a prebuilt runtime bundle. The Linux binaries are still built and attached to
+# the GitHub release. npm skips the missing optional dependency on install.
 #
 # ────────────────────────────────────────────────────────────────────
 # BEFORE FIRST USE — required GitHub secrets (Settings → Secrets → Actions):
@@ -21,8 +29,16 @@ name: Release
 #   APPLE_TEAM_ID                        487XSFNFDS
 #   APPLE_APP_SPECIFIC_PASSWORD          appleid.apple.com → Sign-In and
 #                                        Security → App-Specific Passwords
-#   NPM_TOKEN                            npmjs.com → Access Tokens → Granular
-#                                        token with publish rights on @fendsh/*
+#
+# npm auth uses Trusted Publishing (OIDC) — no NPM_TOKEN secret. Configure
+# once per package on npmjs.com → package Settings → Trusted Publisher:
+#   Publisher       GitHub Actions
+#   Organization    Lisovate
+#   Repository      fend
+#   Workflow        release.yml
+#   Environment     (blank)
+# Needed for @fendsh/cli and @fendsh/cli-darwin-arm64. Add
+# @fendsh/cli-linux-x64 when its publishing resumes.
 #
 # Action SHAs match .github/workflows/ci.yml. Pin any new ones before merging.
 # ────────────────────────────────────────────────────────────────────
@@ -33,24 +49,206 @@ on:
       - 'v*'
 
 permissions:
-  contents: write       # for creating the GitHub Release
-  id-token: write       # for npm Sigstore provenance via OIDC
+  contents: read
 
 jobs:
   # ────────────────────────────────────────────────────────────────
-  # Job 1 — macOS arm64: build, Developer-ID-sign, notarize
+  # Job 1 — reject a bad tag before anything is built or published
   # ────────────────────────────────────────────────────────────────
-  build-darwin-arm64:
-    name: build-darwin-arm64
-    runs-on: macos-14
+  check-version:
+    name: check-version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Set up Swift
-        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2.4.0
+      - name: Set up Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
-          swift-version: "5.10"
+          node-version: '24'
+
+      - name: Verify every version source matches root package.json
+        run: ./scripts/check-versions.sh
+
+      - name: Resolve version and npm dist-tag
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          ROOT_VERSION=$(node -p "require('./package.json').version")
+          if [ "$ROOT_VERSION" != "$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json version $ROOT_VERSION" >&2
+            exit 1
+          fi
+
+          if [[ "$VERSION" == *-* ]]; then
+            NPM_TAG="next"
+          else
+            NPM_TAG="latest"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=$NPM_TAG" >> "$GITHUB_OUTPUT"
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 2a — Linux arm64: build the macOS guest runtime bundle
+  #          (vmlinuz + initrd + rootfs.img → fend-runtime-darwin-arm64-v$VER.tar.xz)
+  #          Its SHA256 is baked into the notarized binary by
+  #          build-darwin-arm64, so first-run verification needs no
+  #          out-of-band trust.
+  # ────────────────────────────────────────────────────────────────
+  build-runtime-darwin-arm64:
+    name: build-runtime-darwin-arm64
+    needs: check-version
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write       # for signing the provenance attestation
+      attestations: write   # for actions/attest-build-provenance
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-musl
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: fendd -> target
+
+      - name: Build fendd (aarch64-musl)
+        run: |
+          set -euo pipefail
+          # cd so fendd/.cargo/config.toml (linker = rust-lld) is honoured.
+          (cd fendd && cargo build --release --locked --target aarch64-unknown-linux-musl --bin fendd)
+          file fendd/target/aarch64-unknown-linux-musl/release/fendd
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils cpio file gpgv jq ubuntu-keyring xz-utils zstd
+
+      - name: Build runtime bundle
+        run: |
+          bash scripts/build-runtime-bundle.sh \
+            --version "$VERSION" \
+            --fendd-bin fendd/target/aarch64-unknown-linux-musl/release/fendd \
+            --output-dir out
+
+      - name: Attest runtime bundle provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: out/fend-runtime-darwin-arm64-v${{ needs.check-version.outputs.version }}.tar.xz
+
+      - name: Upload runtime artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: runtime-darwin-arm64
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 2b — Linux x64: build host fend + fend-daemon and guest fendd (musl).
+  # The guest is a KVM VM, so fendd has to match the host architecture.
+  # ────────────────────────────────────────────────────────────────
+  build-linux-x64:
+    name: build-linux-x64
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: |
+            linux -> target
+            fendd -> target
+
+      - name: Build host and guest binaries (x86_64-musl)
+        run: |
+          set -euo pipefail
+
+          TARGET="x86_64-unknown-linux-musl"
+          # cd into each crate so its .cargo/config.toml, if any, is picked up.
+          (cd linux && cargo build --release --locked --target "$TARGET" --bin fend --bin fend-daemon)
+          (cd fendd && cargo build --release --locked --target "$TARGET" --bin fendd)
+
+          # fend starts the fend-daemon that sits next to it.
+          PLATFORM_DIR="packages/cli-linux-x64"
+          mkdir -p "$PLATFORM_DIR/bin" "$PLATFORM_DIR/libexec"
+          cp "linux/target/$TARGET/release/fend" "$PLATFORM_DIR/bin/fend"
+          cp "linux/target/$TARGET/release/fend-daemon" "$PLATFORM_DIR/bin/fend-daemon"
+          cp "fendd/target/$TARGET/release/fendd" "$PLATFORM_DIR/libexec/fendd"
+
+          for binary in bin/fend bin/fend-daemon libexec/fendd; do
+            chmod +x "$PLATFORM_DIR/$binary"
+            readelf -h "$PLATFORM_DIR/$binary" | grep -q 'Machine:.*X86-64'
+          done
+
+      - name: Upload linux-x64 artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cli-linux-x64
+          path: packages/cli-linux-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 3 — macOS arm64: build, Developer-ID-sign, notarize.
+  # Uses the Swift from the image's default Xcode, so the compiler always
+  # matches the SDK.
+  # ────────────────────────────────────────────────────────────────
+  build-darwin-arm64:
+    name: build-darwin-arm64
+    needs: [check-version, build-runtime-darwin-arm64]
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Download runtime artifact (for SHA bake-in)
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: runtime-darwin-arm64
+          path: runtime-out/
+
+      - name: Generate RuntimeManifest.swift with embedded SHA
+        run: |
+          set -euo pipefail
+          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
+          (cd runtime-out && shasum -a 256 -c "${BUNDLE}.sha256")
+
+          bash scripts/write-runtime-manifest.sh \
+            --version "$VERSION" \
+            --bundle "$BUNDLE" \
+            --sha256 "$(awk '{print $1}' "runtime-out/${BUNDLE}.sha256")" \
+            --output swift/Sources/FendCommon/RuntimeManifest.swift
+
+          cat swift/Sources/FendCommon/RuntimeManifest.swift
 
       - name: Import Developer ID certificate
         env:
@@ -133,160 +331,143 @@ jobs:
           codesign -dv "$BINARY"
 
       - name: Upload darwin-arm64 artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cli-darwin-arm64
           path: packages/cli-darwin-arm64/
+          if-no-files-found: error
           retention-days: 7
 
   # ────────────────────────────────────────────────────────────────
-  # Job 2 — Linux x64: build host fend + fend-daemon and guest fendd (musl).
-  # The guest is a KVM VM, so fendd has to match the host architecture.
+  # Job 4 — create the GitHub release with the runtime bundle and binaries
   # ────────────────────────────────────────────────────────────────
-  build-linux-x64:
-    name: build-linux-x64
+  github-release:
+    name: github-release
+    needs: [check-version, build-runtime-darwin-arm64, build-darwin-arm64, build-linux-x64]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # for creating the GitHub release
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+      - name: Download runtime-darwin-arm64 artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-musl
-
-      - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          workspaces: |
-            linux -> target
-            fendd -> target
-
-      - name: Build host and guest binaries (x86_64-musl)
-        run: |
-          set -euo pipefail
-
-          TARGET="x86_64-unknown-linux-musl"
-          # cd into each crate so its .cargo/config.toml, if any, is picked up.
-          (cd linux && cargo build --release --locked --target "$TARGET" --bin fend --bin fend-daemon)
-          (cd fendd && cargo build --release --locked --target "$TARGET" --bin fendd)
-
-          # fend starts the fend-daemon that sits next to it.
-          PLATFORM_DIR="packages/cli-linux-x64"
-          mkdir -p "$PLATFORM_DIR/bin" "$PLATFORM_DIR/libexec"
-          cp "linux/target/$TARGET/release/fend" "$PLATFORM_DIR/bin/fend"
-          cp "linux/target/$TARGET/release/fend-daemon" "$PLATFORM_DIR/bin/fend-daemon"
-          cp "fendd/target/$TARGET/release/fendd" "$PLATFORM_DIR/libexec/fendd"
-
-          for binary in bin/fend bin/fend-daemon libexec/fendd; do
-            chmod +x "$PLATFORM_DIR/$binary"
-            readelf -h "$PLATFORM_DIR/$binary" | grep -q 'Machine:.*X86-64'
-          done
-
-      - name: Upload linux-x64 artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: cli-linux-x64
-          path: packages/cli-linux-x64/
-          retention-days: 7
-
-  # ────────────────────────────────────────────────────────────────
-  # Job 3 — publish the macOS and root packages to npm with provenance,
-  #          then create the GitHub release (Linux npm is paused, see top)
-  # ────────────────────────────────────────────────────────────────
-  publish:
-    name: publish
-    needs: [build-darwin-arm64, build-linux-x64]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
+          name: runtime-darwin-arm64
+          path: runtime-out/
 
       - name: Download darwin-arm64 artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: cli-darwin-arm64
-          path: packages/cli-darwin-arm64/
+          path: cli-darwin-arm64/
 
-      - name: Verify artifacts and version match
+      - name: Download linux-x64 artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cli-linux-x64
+          path: cli-linux-x64/
+
+      - name: Package release assets
         run: |
           set -euo pipefail
+          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
+          test -f runtime-out/manifest.json
+          (cd runtime-out && sha256sum -c "${BUNDLE}.sha256")
+
           # upload-artifact does not preserve the executable bit.
-          chmod +x packages/cli-darwin-arm64/bin/fend
-          test -x packages/cli-darwin-arm64/bin/fend
+          chmod +x cli-darwin-arm64/bin/fend \
+            cli-linux-x64/bin/fend cli-linux-x64/bin/fend-daemon cli-linux-x64/libexec/fendd
+          test -x cli-darwin-arm64/bin/fend
+          test -x cli-linux-x64/bin/fend
+          test -x cli-linux-x64/bin/fend-daemon
+          test -x cli-linux-x64/libexec/fendd
 
-          ROOT_VERSION=$(node -p "require('./package.json').version")
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          if [ "$ROOT_VERSION" != "$TAG_VERSION" ]; then
-            echo "tag $TAG_VERSION does not match package.json version $ROOT_VERSION" >&2
-            exit 1
-          fi
+          mkdir assets
+          cp "runtime-out/${BUNDLE}" "runtime-out/${BUNDLE}.sha256" runtime-out/manifest.json assets/
+          tar -czf "assets/fend-darwin-arm64-v${VERSION}.tar.gz" -C cli-darwin-arm64 LICENSE bin/fend
+          tar -czf "assets/fend-linux-x64-v${VERSION}.tar.gz" -C cli-linux-x64 \
+            LICENSE bin/fend bin/fend-daemon libexec/fendd
+          (cd assets && sha256sum fend-darwin-arm64-*.tar.gz fend-linux-x64-*.tar.gz > SHA256SUMS)
 
-          DARWIN_VERSION=$(node -p "require('./packages/cli-darwin-arm64/package.json').version")
-          LINUX_VERSION=$(node -p "require('./packages/cli-linux-x64/package.json').version")
-          if [ "$DARWIN_VERSION" != "$ROOT_VERSION" ] || [ "$LINUX_VERSION" != "$ROOT_VERSION" ]; then
-            echo "platform package versions do not match root ($ROOT_VERSION)" >&2
-            exit 1
-          fi
-
-      - name: Determine npm dist-tag
-        id: tag
-        run: |
-          TAG_REF="${GITHUB_REF#refs/tags/}"
-          if [[ "$TAG_REF" == *"-alpha"* ]]; then
-            echo "tag=alpha" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG_REF" == *"-beta"* ]]; then
-            echo "tag=beta" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG_REF" == *"-rc"* ]]; then
-            echo "tag=next" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=latest" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish @fendsh/cli-darwin-arm64
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        working-directory: packages/cli-darwin-arm64
-        run: npm publish --provenance --access public --tag "${{ steps.tag.outputs.tag }}"
-
-      - name: Publish @fendsh/cli (root)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public --tag "${{ steps.tag.outputs.tag }}"
-
-      # Until 1.0, point `latest` at the newest prerelease so users
-      # following the README `npm install -g @fendsh/cli` quickstart
-      # get the current alpha instead of whatever shipped first.
-      # Drop this step once a non-prerelease tag (e.g. v1.0.0) lands.
-      - name: Move latest dist-tag to this prerelease
-        if: steps.tag.outputs.tag != 'latest'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          npm dist-tag add "@fendsh/cli@${VERSION}" latest
-          npm dist-tag add "@fendsh/cli-darwin-arm64@${VERSION}" latest
-
+      # gh uploads the assets to a draft and publishes it once they are all up.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.tag.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          NPM_TAG: ${{ needs.check-version.outputs.npm_tag }}
         run: |
           set -euo pipefail
-          TAG_REF="${GITHUB_REF#refs/tags/}"
-          ARGS=("$TAG_REF" --title "$TAG_REF" --generate-notes)
-          if [ "$TAG_NAME" != "latest" ]; then
+          ARGS=("$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes)
+          if [ "$NPM_TAG" != "latest" ]; then
             ARGS+=(--prerelease)
           fi
-          gh release create "${ARGS[@]}"
+          gh release create "${ARGS[@]}" assets/*
+
+  # ────────────────────────────────────────────────────────────────
+  # Job 5 — publish the macOS and root packages to npm
+  #          (Linux npm is paused, see top)
+  # ────────────────────────────────────────────────────────────────
+  publish-npm:
+    name: publish-npm
+    needs: [check-version, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write       # for npm Trusted Publishing and provenance
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      NPM_TAG: ${{ needs.check-version.outputs.npm_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # Trusted Publishing needs Node >= 22.14 and npm >= 11.5.1. Node 24
+      # ships a new enough npm.
+      - name: Set up Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Download runtime-darwin-arm64 artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: runtime-darwin-arm64
+          path: runtime-out/
+
+      # Fetch the bundle the way an installed fend does, without credentials.
+      - name: Verify the published runtime bundle
+        run: |
+          set -euo pipefail
+          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
+          mkdir published
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --retry 5 --retry-all-errors --retry-delay 5 \
+            --output "published/${BUNDLE}" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${BUNDLE}"
+          (cd published && sha256sum -c "../runtime-out/${BUNDLE}.sha256")
+
+      - name: Download darwin-arm64 artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cli-darwin-arm64
+          path: packages/cli-darwin-arm64/
+
+      - name: Restore the executable bit
+        run: |
+          set -euo pipefail
+          # upload-artifact does not preserve it.
+          chmod +x packages/cli-darwin-arm64/bin/fend
+          test -x packages/cli-darwin-arm64/bin/fend
+
+      # Prereleases go out as `next`, stable versions as `latest`. The dist-tag
+      # is set by the publish itself: by default a trusted publisher may not
+      # run `npm dist-tag`.
+      - name: Publish @fendsh/cli-darwin-arm64
+        working-directory: packages/cli-darwin-arm64
+        run: npm publish --provenance --access public --tag "$NPM_TAG"
+
+      - name: Publish @fendsh/cli (root)
+        run: npm publish --provenance --access public --tag "$NPM_TAG"

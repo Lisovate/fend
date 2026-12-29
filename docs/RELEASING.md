@@ -1,11 +1,39 @@
 # Releasing Fend
 
 Pushing an annotated `v*` tag triggers `.github/workflows/release.yml`,
-which builds the signed + notarized macOS arm64 and Linux x64 musl
-binaries, publishes all three `@fendsh/*` npm packages with Sigstore
-provenance, and creates the GitHub release. The manual flow below the
-fold is the fallback when CI auth is unavailable or the workflow is
-mid-fix.
+which runs these jobs in order:
+
+1. `check-version` stops the release if the tag doesn't match
+   `package.json` or any version source has drifted.
+2. `build-runtime-darwin-arm64` builds the macOS guest runtime bundle
+   (kernel + initrd + ext4 rootfs image) on an `ubuntu-24.04-arm` runner.
+   Build provenance is attested via `actions/attest-build-provenance`, so
+   anyone can check the bundle with `gh attestation verify`.
+   `build-linux-x64` builds the Linux x64 musl binaries alongside it.
+3. `build-darwin-arm64` builds the signed + notarized macOS arm64 binary.
+   It first writes the bundle's URL and SHA256 into a generated
+   `RuntimeManifest.swift`, so the binary knows which bundle to download on
+   first run and how to verify it.
+4. `github-release` creates the GitHub release with these assets:
+   - `fend-runtime-darwin-arm64-v<version>.tar.xz`, its `.sha256`, and
+     `manifest.json`
+   - `fend-darwin-arm64-v<version>.tar.gz` (`fend`)
+   - `fend-linux-x64-v<version>.tar.gz` (`fend`, `fend-daemon`, `fendd`)
+   - `SHA256SUMS` for the two binary archives
+5. `publish-npm` downloads the bundle from its public URL, checks its
+   SHA256, then publishes `@fendsh/cli-darwin-arm64` and `@fendsh/cli` with
+   Sigstore provenance.
+
+**The GitHub release must exist before the npm publish.** The macOS binary
+fetches the runtime bundle from the release on first run, so publishing to
+npm first would give early installers a 404.
+
+**Linux npm publishing is paused** until a Linux runtime bundle ships:
+`@fendsh/cli-linux-x64` does not work without one. npm skips the missing
+optional dependency when it installs `@fendsh/cli`.
+
+The manual flow below the fold is the fallback when CI auth is
+unavailable or the workflow is mid-fix.
 
 ## Release tag format
 
@@ -20,20 +48,28 @@ v1.0.0
 
 The workflow assigns the npm dist-tag from the suffix:
 
-| Tag suffix       | npm dist-tag |
-|------------------|--------------|
-| `-alpha`         | `alpha`      |
-| `-beta`          | `beta`       |
-| `-rc`            | `next`       |
-| (no suffix)      | `latest`     |
+| Tag                                          | npm dist-tag |
+|----------------------------------------------|--------------|
+| Prerelease (`-alpha.1`, `-beta.1`, `-rc.1`)  | `next`       |
+| Stable (no suffix)                           | `latest`     |
 
-During the alpha series the workflow also moves `latest` to each
-new prerelease so `npm install -g @fendsh/cli` picks up the newest
-alpha. This stops once a non-prerelease tag ships.
+`npm publish --tag` sets the dist-tag. The workflow never runs
+`npm dist-tag`, which a trusted publisher may not do by default.
+
+This means a prerelease does not move `latest`, so
+`npm install -g @fendsh/cli` keeps installing whatever `latest` points at.
+Prerelease users need `npm install -g @fendsh/cli@next`. To point `latest`
+at a prerelease, run this from a maintainer's npm login once the workflow
+has finished:
+
+```bash
+npm dist-tag add @fendsh/cli-darwin-arm64@<version>    latest
+npm dist-tag add @fendsh/cli@<version>                 latest
+```
 
 ## Required GitHub secrets (one-time setup)
 
-The workflow refuses to publish without these. Set them under
+The workflow can't sign or notarize without these. Set them under
 `Settings → Secrets → Actions`:
 
 | Secret                                 | Source                                                                              |
@@ -43,10 +79,25 @@ The workflow refuses to publish without these. Set them under
 | `APPLE_ID`                             | The Apple ID associated with the Developer ID cert                                  |
 | `APPLE_TEAM_ID`                        | `487XSFNFDS`                                                                        |
 | `APPLE_APP_SPECIFIC_PASSWORD`          | `appleid.apple.com → Sign-In and Security → App-Specific Passwords`                 |
-| `NPM_TOKEN`                            | `npmjs.com → Access Tokens → Granular access`, publish scope on `@fendsh/*`         |
 
-`NPM_TOKEN` must be an automation token so it bypasses 2FA in CI;
-interactive WebAuthn / OTP login does not work inside GitHub Actions.
+## npm Trusted Publishing (one-time setup)
+
+npm auth uses **Trusted Publishing** (OIDC), so there is no `NPM_TOKEN`
+secret. The workflow exchanges GitHub's id-token for a short-lived publish
+credential at runtime, leaving nothing to rotate or leak.
+
+Set this up once per package on npmjs.com, under the package's
+`Settings → Trusted Publisher`:
+
+- **Publisher**    GitHub Actions
+- **Organization** `Lisovate`
+- **Repository**   `fend`
+- **Workflow**     `release.yml`
+- **Environment**  *(blank)*
+
+`@fendsh/cli` and `@fendsh/cli-darwin-arm64` need it now. Add
+`@fendsh/cli-linux-x64` when its publishing resumes. Allow only
+`npm publish`.
 
 ## Before tagging
 
@@ -56,6 +107,7 @@ interactive WebAuthn / OTP login does not work inside GitHub Actions.
 
 ```bash
 ./scripts/check-versions.sh                # every version source matches root package.json
+bash scripts/test-write-runtime-manifest.sh
 swift test --package-path swift
 cargo test --manifest-path fendd/Cargo.toml
 cargo test --manifest-path linux/Cargo.toml
@@ -92,6 +144,21 @@ guard — it fails the PR if any drift:
 - `swift/Sources/FendCLI/Fend.swift` (the hardcoded `version:` argument)
 - `README.md` (the `fend --version` sample comment)
 
+Leave `swift/Sources/FendCommon/RuntimeManifest.swift` alone. It stays at
+the `dev` placeholder, and the workflow generates the real one.
+
+## Changing the runtime bundle format
+
+`schema_version` in `scripts/build-runtime-bundle.sh` and `schemaVersion` in
+`scripts/write-runtime-manifest.sh` must match. `fend` refuses a bundle with
+a newer schema than its own. Bump both when an older `fend` could not use
+the new bundle:
+
+| Schema | Change                                                         |
+|--------|----------------------------------------------------------------|
+| 1      | First bundle format                                            |
+| 2      | `fendd` requires the per-boot auth disk (`auth.img`)           |
+
 ## Drafting release notes
 
 - Start from the matching version entry in [CHANGELOG.md](../CHANGELOG.md)
@@ -106,41 +173,67 @@ guard — it fails the PR if any drift:
 
 ## Manual fallback (workflow down)
 
-If `release.yml` is broken or the secrets are not yet set, publish from
-a clean checkout on Apple Silicon:
+If `release.yml` is broken or the secrets are not yet set, publish from a
+clean checkout of the tag. Keep the same order as the workflow.
+
+1. On an arm64 Ubuntu 24.04 machine with Docker, build the runtime bundle
+   and copy `out/` to the Mac:
 
 ```bash
+(cd fendd && cargo build --release --locked --target aarch64-unknown-linux-musl --bin fendd)
+bash scripts/build-runtime-bundle.sh --version <version> --output-dir out
+```
+
+2. On Apple Silicon, bake the bundle's SHA256 into the binary, build it,
+   then restore the placeholder:
+
+```bash
+BUNDLE=fend-runtime-darwin-arm64-v<version>.tar.xz
+bash scripts/write-runtime-manifest.sh \
+    --version <version> \
+    --bundle "$BUNDLE" \
+    --sha256 "$(awk '{print $1}' "out/$BUNDLE.sha256")" \
+    --output swift/Sources/FendCommon/RuntimeManifest.swift
 ./scripts/build-binary.sh                  # signed + notarized macOS arm64
-./scripts/build-linux-binary-docker.sh     # static-pie ELF host fend + aarch64-musl fendd
-
-(cd packages/cli-darwin-arm64 && npm publish --access public --tag alpha)
-(cd packages/cli-linux-x64    && npm publish --access public --tag alpha)
-                                  npm publish --access public --tag alpha
+git checkout -- swift/Sources/FendCommon/RuntimeManifest.swift
 ```
 
-Platform packages must publish first so the root's `optionalDependencies`
-resolve cleanly. With WebAuthn 2FA each publish opens a browser auth
-prompt — accept once and the session covers the remaining publishes.
+   Skipping the manifest step produces a `dev` binary that refuses to
+   download a runtime.
 
-After publishing manually, move `latest` so the README quickstart works:
+3. Create the GitHub release with the bundle. Drop `--prerelease` for a
+   stable version:
 
 ```bash
-npm dist-tag add @fendsh/cli@<version>                 latest
-npm dist-tag add @fendsh/cli-darwin-arm64@<version>    latest
-npm dist-tag add @fendsh/cli-linux-x64@<version>       latest
+gh release create v<version> --verify-tag --prerelease --generate-notes \
+    "out/$BUNDLE" "out/$BUNDLE.sha256" out/manifest.json
 ```
 
-Then create the GitHub release the workflow would have created:
+4. Publish to npm. Use `--tag latest` for a stable version:
 
 ```bash
-gh release create v<version> --prerelease --generate-notes
+(cd packages/cli-darwin-arm64 && npm publish --access public --tag next)
+npm publish --access public --tag next
 ```
+
+The platform package must publish first so the root's
+`optionalDependencies` resolve cleanly. With WebAuthn 2FA each publish
+opens a browser auth prompt — accept once and the session covers the
+remaining publishes. Do not publish `@fendsh/cli-linux-x64` while it is
+paused.
 
 ## After release
 
 - Verify `npm install -g @fendsh/cli@<version>` from a clean machine
 - Verify `fend --version` reports `<version>`
-- Verify `fend doctor`
+- Verify `fend doctor` — runtime section should report `[!]` (not
+  installed) before the first `fend setup` / `fend <cmd>` run, then
+  `[✓]` with the matching `version` afterwards
+- Run `fend setup` and confirm the download/verify/install path picks
+  up the GH Release asset under ~2 minutes on a normal connection
 - Verify a real `fend npm install` run on macOS Apple Silicon
+- Optional: `gh attestation verify
+  fend-runtime-darwin-arm64-v<version>.tar.xz --owner Lisovate` should
+  return a verified provenance record built from this exact tag
 - Announce only after the install path, security policy links, and
   release notes all look correct

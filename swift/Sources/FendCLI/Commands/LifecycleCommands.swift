@@ -140,23 +140,32 @@ struct Doctor: ParsableCommand {
         abstract: "Check prerequisites and system compatibility"
     )
 
-    func run() {
-        let paths = FendPaths()
+    func run() throws {
         let projectDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        let report = DoctorChecks.evaluate(DoctorChecks.currentProbe(paths: paths, projectDir: projectDir))
+        let sections = DoctorChecks.sections(paths: FendPaths(), projectDir: projectDir)
 
-        TerminalUI.section(report.title)
-        TerminalUI.fields(report.fields)
-
-        if report.issues.isEmpty {
+        TerminalUI.section(
+            RuntimeManifest.isDevBuild
+                ? "fend doctor (development build)"
+                : "fend doctor (fend \(RuntimeManifest.runtimeVersion))"
+        )
+        TerminalUI.blank(.stdout)
+        for section in sections {
+            TerminalUI.doctorSection(section)
             TerminalUI.blank(.stdout)
-            TerminalUI.success("all checks passed", stream: .stdout)
-        } else {
-            TerminalUI.blank(.stdout)
-            for issue in report.issues {
-                TerminalUI.warning(issue, stream: .stdout)
-            }
         }
+
+        let exitCode = DoctorChecks.exitCode(for: sections)
+        guard exitCode == 0 else {
+            let failed = sections.filter { $0.required && $0.status == .fail }
+            TerminalUI.error(
+                "required checks failed",
+                detail: failed.map(\.title).joined(separator: ", "),
+                stream: .stdout
+            )
+            throw ExitCode(exitCode)
+        }
+        TerminalUI.success("all required checks passed", stream: .stdout)
     }
 }
 

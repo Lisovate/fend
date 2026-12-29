@@ -141,6 +141,27 @@ enum TerminalUI {
         }
     }
 
+    /// A titled group of checks, each with its status if it has one.
+    static func doctorSection(_ section: DoctorSection, stream: Stream = .stdout) {
+        let color = shouldUseColor(stream: stream)
+        func bracket(_ status: CheckStatus) -> String {
+            style(status.bracket, status.color, enabled: color)
+        }
+
+        writeLine("\(bracket(section.status)) \(style(section.title, .bold, enabled: color))", stream: stream)
+        let width = section.fields.map(\.label.count).max() ?? 0
+        for field in section.fields {
+            let label = style(
+                field.label.padding(toLength: width, withPad: " ", startingAt: 0), .dim, enabled: color
+            )
+            let status = field.status.map(bracket) ?? "   "
+            writeLine("    \(status) \(label)  \(field.value)", stream: stream)
+        }
+        for note in section.notes {
+            writeLine("    \(style(note, .dim, enabled: color))", stream: stream)
+        }
+    }
+
     static func table(headers: [String], rows: [[String]], stream: Stream = .stdout) {
         guard !headers.isEmpty else { return }
         let normalizedRows = rows.map { row in

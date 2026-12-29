@@ -1,6 +1,9 @@
 #!/bin/bash
 # Downloads a Linux kernel and builds runtime artifacts for fend VMs.
-# Stores everything in ~/.fend/runtime/
+#
+# Run it with: fend setup --build-from-source
+# That sets FEND_RUNTIME_DIR to an empty directory and installs the result. fend
+# doesn't use files that are put into ~/.fend/runtime/ in any other way.
 #
 # Produces:
 #   vmlinuz    — Ubuntu ARM64 kernel (~10MB)
@@ -12,13 +15,20 @@
 
 set -euo pipefail
 
+if [ -z "${FEND_RUNTIME_DIR:-}" ]; then
+    echo "fend: FEND_RUNTIME_DIR is not set; run: fend setup --build-from-source" >&2
+    exit 1
+fi
+
 # Resolve paths early (before any cd commands change cwd)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 FEND_HOME="${HOME}/.fend"
-RUNTIME_DIR="${FEND_HOME}/runtime"
-WORK_DIR="${FEND_HOME}/tmp/build-runtime"
+RUNTIME_DIR="${FEND_RUNTIME_DIR}"
+mkdir -p "${FEND_HOME}/tmp" "${RUNTIME_DIR}"
+WORK_DIR="$(mktemp -d "${FEND_HOME}/tmp/build-runtime.XXXXXX")"
+trap 'rm -rf "${WORK_DIR}"' EXIT
 
 # Ubuntu 24.04 Noble - kernel known to work with Virtualization.framework
 UBUNTU_BASE="https://cloud-images.ubuntu.com/releases/noble/release/unpacked"
@@ -30,8 +40,6 @@ ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/main/aar
 
 echo "fend: preparing runtime files..."
 echo "  target: ${RUNTIME_DIR}"
-
-mkdir -p "${RUNTIME_DIR}" "${WORK_DIR}"
 
 # ─── Step 1: Download Ubuntu kernel ───────────────────────────────────
 
@@ -161,9 +169,8 @@ if [ ! -d "${MODULES_DIR}" ]; then
         echo "  modules: ports.ubuntu.com failed, trying alternate..."
         MODULES_URL="https://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux-hwe-6.8/${MODULES_DEB}"
         if ! curl -fsSL "${MODULES_URL}" -o "${WORK_DIR}/modules.deb" 2>/dev/null; then
-            echo "  modules: WARNING - could not download kernel modules"
-            mkdir -p "${MODULES_DIR}"
-            touch "${MODULES_DIR}/.no-modules"
+            echo "  ERROR: could not download kernel modules for ${KVER}" >&2
+            exit 1
         fi
     fi
 
@@ -186,7 +193,7 @@ if [ ! -d "${MODULES_DIR}" ]; then
         mkdir -p "${MODULES_DIR}"
 
         for mod in virtiofs fuse virtio_net virtio_pci virtio_ring virtio \
-                   vsock vmw_vsock_virtio_transport vmw_vsock_virtio_transport_common; do
+                   vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
             MOD_FILE=$(find "${WORK_DIR}/modules_extract" -name "${mod}.ko*" -type f 2>/dev/null | head -1)
             if [ -n "${MOD_FILE}" ]; then
                 case "${MOD_FILE}" in
@@ -286,13 +293,15 @@ if [ -d "${MODULES_DIR}" ] && [ ! -f "${MODULES_DIR}/.no-modules" ]; then
     echo "  initrd: included $(ls "${INITRD_ROOT}/lib/modules/"*.ko 2>/dev/null | wc -l | tr -d ' ') kernel modules"
 fi
 
-# Create /init script — loads modules, mounts root disk, switch_root to fendd
+# Create /init script — loads modules in dependency order, mounts root disk, switch_root to fendd
 cat > "${INITRD_ROOT}/init" << 'INIT_EOF'
 #!/bin/sh
 /bin/mount -t devtmpfs devtmpfs /dev
 /bin/mount -t proc proc /proc
-for m in /lib/modules/*.ko; do
-    [ -f "$m" ] && /bin/insmod "$m" 2>/dev/null
+for mod in virtio_ring virtio virtio_mmio virtio_pci_modern_dev virtio_pci_legacy_dev \
+           virtio_pci virtio_blk virtio_net fuse virtiofs \
+           vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+    [ -f "/lib/modules/${mod}.ko" ] && /bin/insmod "/lib/modules/${mod}.ko" 2>/dev/null
 done
 /bin/mount -t ext4 /dev/vda /mnt/root
 exec /bin/switch_root /mnt/root /usr/local/bin/fendd
@@ -439,6 +448,7 @@ MKFS_EOF
         -v "${ROOTFS_TAR}:/rootfs.tar:ro" \
         -v "${RUNTIME_DIR}:/output" \
         fend-mkfs /bin/bash -c "
+            set -euo pipefail
             mkdir -p /rootfs_dir
             tar -xf /rootfs.tar -C /rootfs_dir
             # Remove Docker artifacts
@@ -476,10 +486,4 @@ fi
 
 rm -rf "${WORK_DIR}"
 
-echo ""
-echo "fend: runtime ready"
-echo "  kernel:  ${KERNEL_PATH}"
-echo "  initrd:  ${INITRD_PATH}"
-echo "  rootfs:  ${ROOTFS_PATH}"
-echo ""
-echo "You can now run: fend <command>"
+echo "fend: runtime built"

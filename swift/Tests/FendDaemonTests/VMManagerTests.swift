@@ -144,6 +144,38 @@ final class VMManagerTests: XCTestCase {
         XCTAssertTrue(boot.manager.status().isEmpty)
     }
 
+    // MARK: - Guest runtime
+
+    func testBootFailsWithInstructionsUnlessRuntimeIsReady() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = FendPaths(home: dir)
+        try paths.ensureDirectories()
+        try await assertBootAsksForSetup(paths: paths, projectDir: dir, mentioning: "not installed")
+
+        // The runtime from before guest authentication.
+        try installRuntime(schema: 1, in: paths)
+        try await assertBootAsksForSetup(paths: paths, projectDir: dir, mentioning: "schema 1")
+    }
+
+    private func assertBootAsksForSetup(
+        paths: FendPaths,
+        projectDir: URL,
+        mentioning text: String,
+        line: UInt = #line
+    ) async throws {
+        let key = VMKey(projectDir: projectDir, networkMode: .off, isolated: false)
+        let vm = try VMInstance(key: key, config: FendConfig(), paths: paths)
+        do {
+            try await vm.start()
+            XCTFail("expected the boot to fail", line: line)
+        } catch FendError.missingRuntime(let message) {
+            XCTAssertTrue(message.contains(text), message, line: line)
+            XCTAssertTrue(message.contains("fend setup"), message, line: line)
+        }
+        XCTAssertFalse(vm.isUsable, line: line)
+    }
+
     // MARK: - VMLease
 
     func testLeaseReleasesExactlyOnce() throws {
@@ -254,9 +286,7 @@ private final class HeldBoot {
         manager = VMManager(paths: paths)
 
         try paths.ensureDirectories()
-        for name in ["vmlinuz", "initrd", "rootfs.img"] {
-            try Data().write(to: paths.runtimeDir.appendingPathComponent(name))
-        }
+        try installRuntime(schema: RuntimeManifest.schemaVersion, in: paths)
         try fm.createDirectory(at: project, withIntermediateDirectories: true)
 
         let bin = dir.appendingPathComponent("bin")
@@ -328,6 +358,15 @@ private func waitUntil(timeout: TimeInterval = 10, _ condition: () -> Bool) -> B
         Thread.sleep(forTimeInterval: 0.01)
     }
     return true
+}
+
+/// Create a runtime that passes for an installed one but can't boot.
+private func installRuntime(schema: Int, in paths: FendPaths) throws {
+    for name in ["vmlinuz", "initrd", "rootfs.img"] {
+        try Data().write(to: paths.runtimeDir.appendingPathComponent(name))
+    }
+    try Data(RuntimeManifest.runtimeVersion.utf8).write(to: paths.runtimeDir.appendingPathComponent(".version"))
+    try Data(String(schema).utf8).write(to: paths.runtimeDir.appendingPathComponent(".schema"))
 }
 
 private func tempDir() throws -> URL {

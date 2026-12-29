@@ -1,73 +1,248 @@
 import Foundation
 import FendCommon
 
-enum DoctorPlatform: Equatable {
-    case macOS
-    case other(String)
+enum CheckStatus {
+    case pass
+    case warn
+    case fail
+
+    var bracket: String {
+        switch self {
+        case .pass: return "[✓]"
+        case .warn: return "[!]"
+        case .fail: return "[✗]"
+        }
+    }
+
+    var color: TerminalUI.ANSIColor {
+        switch self {
+        case .pass: return .green
+        case .warn: return .yellow
+        case .fail: return .red
+        }
+    }
 }
 
-struct DoctorProbe: Equatable {
-    var platform: DoctorPlatform
-    var osDescription: String
-    var architecture: String
-    var runtimeDir: URL
-    var kernelPath: URL
-    var initrdPath: URL
-    var rootfsPath: URL
-    var kernelExists: Bool
-    var initrdExists: Bool
-    var rootfsExists: Bool
-    var dockerAvailable: Bool
-    var configSummary: String
-    /// Set if the project config or the host policy can't be loaded, which
-    /// prevents every sandboxed command from running.
-    var configError: String?
-    /// Host policy files in effect.
-    var policyFiles: [URL] = []
+struct DoctorField {
+    let label: String
+    let value: String
+    /// Nil if the field is only informative.
+    var status: CheckStatus?
 }
 
-struct DoctorReport {
-    var title: String
-    var fields: [(String, String)]
-    var issues: [String]
+/// A group of related checks.
+struct DoctorSection {
+    let title: String
+    /// Whether fend can't work if this section fails.
+    let required: Bool
+    let status: CheckStatus
+    let fields: [DoctorField]
+    var notes: [String] = []
+}
+
+/// Why this looks like the machine of a fend contributor.
+enum DevMode: Equatable {
+    case envOverride
+    case repoCheckout(String)
+    case unsignedBinary
+    case none
 }
 
 enum DoctorChecks {
-    static func currentProbe(
-        paths: FendPaths,
-        projectDir: URL,
-        policyFiles: [URL] = HostPolicy.defaultFiles
-    ) -> DoctorProbe {
-        let runtimeDir = paths.runtimeDir
-        let rootfsPath = paths.rootfsImagePath
-        let fm = FileManager.default
+    static func sections(paths: FendPaths, projectDir: URL) -> [DoctorSection] {
+        let identity = signingIdentity()
+        return [
+            systemSection(),
+            runtimeSection(paths: paths),
+            configSection(projectDir: projectDir),
+            signatureSection(identity: identity),
+            contributorSection(devMode: detectDevMode(signingIdentity: identity)),
+        ]
+    }
 
-        let configSummary: String
-        var configError: String?
-        do {
-            configSummary = summary(of: try FendConfig.load(from: projectDir, policyFiles: policyFiles))
-        } catch {
-            configSummary = "invalid"
-            configError = TerminalUI.describe(error)
-        }
+    /// 1 if a required section failed, otherwise 0.
+    static func exitCode(for sections: [DoctorSection]) -> Int32 {
+        sections.contains { $0.required && $0.status == .fail } ? 1 : 0
+    }
 
-        return DoctorProbe(
-            platform: currentPlatform(),
-            osDescription: ProcessInfo.processInfo.operatingSystemVersionString,
-            architecture: currentArchitecture(),
-            runtimeDir: runtimeDir,
-            kernelPath: runtimeDir.appendingPathComponent("vmlinuz"),
-            initrdPath: runtimeDir.appendingPathComponent("initrd"),
-            rootfsPath: rootfsPath,
-            kernelExists: fm.fileExists(atPath: runtimeDir.appendingPathComponent("vmlinuz").path),
-            initrdExists: fm.fileExists(atPath: runtimeDir.appendingPathComponent("initrd").path),
-            rootfsExists: fm.fileExists(atPath: rootfsPath.path),
-            dockerAvailable: processSucceeds("docker", arguments: ["info"]),
-            configSummary: configSummary,
-            configError: configError,
-            policyFiles: policyFiles.filter { fm.fileExists(atPath: $0.path) }
+    // MARK: - Sections
+
+    private static func systemSection() -> DoctorSection {
+        DoctorSection(
+            title: "System",
+            required: true,
+            status: .pass,
+            fields: [
+                DoctorField(label: "macOS", value: ProcessInfo.processInfo.operatingSystemVersionString),
+                DoctorField(label: "architecture", value: currentArchitecture()),
+            ]
         )
     }
+
+    static func runtimeSection(
+        paths: FendPaths,
+        isDevBuild: Bool = RuntimeManifest.isDevBuild
+    ) -> DoctorSection {
+        let expected = "version \(RuntimeManifest.runtimeVersion), schema \(RuntimeManifest.schemaVersion)"
+        let status: CheckStatus
+        let version: String
+        var notes: [String] = []
+        switch RuntimeBootstrap.status(of: paths) {
+        case .ready:
+            status = .pass
+            version = RuntimeBootstrap.origin(of: paths) == .fromSource ? "\(expected) (built from source)" : expected
+        case .outdated(let found):
+            // Release builds replace it before the next command.
+            status = isDevBuild ? .fail : .warn
+            version = "\(found) (expected \(expected))"
+            notes.append("Run `\(RuntimeBootstrap.setupCommand)` to replace the outdated runtime.")
+        case .missing:
+            status = .fail
+            version = "not installed (expected \(expected))"
+            notes.append("Run `\(RuntimeBootstrap.setupCommand)` to install the runtime.")
+        }
+
+        return DoctorSection(
+            title: "Guest runtime",
+            required: true,
+            status: status,
+            fields: [
+                DoctorField(label: "version", value: version, status: status),
+                fileField("kernel", paths.runtimeDir.appendingPathComponent("vmlinuz")),
+                fileField("initrd", paths.runtimeDir.appendingPathComponent("initrd")),
+                fileField("rootfs", paths.rootfsImagePath),
+            ],
+            notes: notes
+        )
+    }
+
+    /// Fails if the project config or the host policy can't be loaded, which
+    /// prevents every sandboxed command from running.
+    static func configSection(
+        projectDir: URL,
+        policyFiles: [URL] = HostPolicy.defaultFiles
+    ) -> DoctorSection {
+        let status: CheckStatus
+        let config: String
+        var notes: [String] = []
+        do {
+            config = summary(of: try FendConfig.load(from: projectDir, policyFiles: policyFiles))
+            status = .pass
+        } catch {
+            config = "invalid"
+            status = .fail
+            notes.append(TerminalUI.describe(error))
+        }
+
+        let policies = policyFiles.map(\.path).filter { FileManager.default.fileExists(atPath: $0) }
+        return DoctorSection(
+            title: "Configuration",
+            required: true,
+            status: status,
+            fields: [
+                DoctorField(label: "config", value: config, status: status),
+                DoctorField(label: "host policy", value: policies.isEmpty ? "none" : policies.joined(separator: ", ")),
+            ],
+            notes: notes
+        )
+    }
+
+    private static func signatureSection(identity: String?) -> DoctorSection {
+        let status: CheckStatus = identity == nil ? .warn : .pass
+        return DoctorSection(
+            title: "Binary signature",
+            required: false,
+            status: status,
+            fields: [DoctorField(label: "identity", value: identity ?? "no Developer ID", status: status)],
+            notes: identity == nil ? ["Release builds are signed, so this fend was probably built locally."] : []
+        )
+    }
+
+    private static func contributorSection(devMode: DevMode) -> DoctorSection {
+        let mode: String
+        switch devMode {
+        case .envOverride: mode = "developer (FEND_DEV)"
+        case .repoCheckout(let path): mode = "developer (.git at \(path))"
+        case .unsignedBinary: mode = "developer (unsigned binary)"
+        case .none: mode = "end user"
+        }
+
+        let hasDocker = processSucceeds("docker", arguments: ["info"])
+        let docker: String
+        if hasDocker {
+            docker = "running"
+        } else if processSucceeds("which", arguments: ["docker"]) {
+            docker = "installed but not running"
+        } else {
+            docker = "not installed"
+        }
+        let hasRust = processSucceeds("which", arguments: ["cargo"])
+
+        return DoctorSection(
+            title: "Contributor tools (optional)",
+            required: false,
+            status: hasDocker && hasRust ? .pass : .warn,
+            fields: [
+                DoctorField(label: "mode", value: mode),
+                DoctorField(label: "docker", value: docker, status: hasDocker ? .pass : .warn),
+                DoctorField(
+                    label: "rust toolchain",
+                    value: hasRust ? "installed" : "not installed",
+                    status: hasRust ? .pass : .warn
+                ),
+            ],
+            notes: hasDocker && hasRust ? [] : ["Only needed for `fend setup --build-from-source`."]
+        )
+    }
+
+    // MARK: - Developer mode
+
+    /// Strongest signal first: FEND_DEV, a binary inside a git checkout, and a
+    /// binary without the signature every release has.
+    static func detectDevMode(signingIdentity: String?) -> DevMode {
+        let override = ProcessInfo.processInfo.environment["FEND_DEV"]?.lowercased()
+        if override == "1" || override == "true" {
+            return .envOverride
+        }
+
+        if var directory = Bundle.main.executableURL?.deletingLastPathComponent() {
+            for _ in 0..<8 where directory.path != "/" {
+                if FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) {
+                    return .repoCheckout(directory.path)
+                }
+                directory.deleteLastPathComponent()
+            }
+        }
+
+        return signingIdentity == nil ? .unsignedBinary : .none
+    }
+
+    /// The Developer ID that signed this binary, if any.
+    private static func signingIdentity() -> String? {
+        guard let executable = Bundle.main.executableURL else { return nil }
+        // codesign reports on stderr.
+        let output = Pipe()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        task.arguments = ["-d", "--verbose=2", executable.path]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = output
+        do {
+            try task.run()
+        } catch {
+            return nil
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+
+        let prefix = "Authority="
+        return String(decoding: data, as: UTF8.self)
+            .split(separator: "\n")
+            .first { $0.hasPrefix("\(prefix)Developer ID Application:") }
+            .map { String($0.dropFirst(prefix.count)) }
+    }
+
+    // MARK: - Helpers
 
     private static func summary(of config: FendConfig) -> String {
         [
@@ -80,58 +255,9 @@ enum DoctorChecks {
         ].joined(separator: " ")
     }
 
-    static func evaluate(_ probe: DoctorProbe) -> DoctorReport {
-        switch probe.platform {
-        case .macOS:
-            return macOSReport(probe)
-        case .other(let name):
-            var report = macOSReport(probe)
-            report.fields.insert(("platform", name), at: 0)
-            report.issues.insert("This host platform is not supported by the Swift macOS CLI.", at: 0)
-            return report
-        }
-    }
-
-    private static func macOSReport(_ probe: DoctorProbe) -> DoctorReport {
-        var issues: [String] = []
-        if !probe.kernelExists || !probe.initrdExists || !probe.rootfsExists {
-            issues.append("Run scripts/prepare-runtime.sh to build runtime artifacts.")
-        }
-        if !probe.dockerAvailable {
-            issues.append("Docker is required to build rootfs.img. Install Docker Desktop for Mac.")
-        }
-
-        if let configError = probe.configError {
-            issues.append(configError)
-        }
-        let policy = probe.policyFiles.map(\.path).joined(separator: ", ")
-
-        return DoctorReport(
-            title: "fend doctor",
-            fields: [
-                ("macOS", probe.osDescription),
-                ("architecture", probe.architecture),
-                ("kernel", artifactValue(probe.kernelPath, exists: probe.kernelExists)),
-                ("initrd", artifactValue(probe.initrdPath, exists: probe.initrdExists)),
-                ("rootfs", artifactValue(probe.rootfsPath, exists: probe.rootfsExists)),
-                ("docker", probe.dockerAvailable ? "available" : "missing"),
-                ("config", probe.configSummary),
-                ("host policy", policy.isEmpty ? "none" : policy),
-            ],
-            issues: issues
-        )
-    }
-
-    private static func artifactValue(_ path: URL, exists: Bool) -> String {
-        exists ? path.path : "missing"
-    }
-
-    private static func currentPlatform() -> DoctorPlatform {
-        #if os(macOS)
-        return .macOS
-        #else
-        return .other(ProcessInfo.processInfo.operatingSystemVersionString)
-        #endif
+    private static func fileField(_ label: String, _ file: URL) -> DoctorField {
+        let exists = FileManager.default.fileExists(atPath: file.path)
+        return DoctorField(label: label, value: exists ? file.path : "missing", status: exists ? .pass : .fail)
     }
 
     private static func currentArchitecture() -> String {

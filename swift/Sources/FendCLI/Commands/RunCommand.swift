@@ -99,6 +99,10 @@ struct Run: AsyncParsableCommand {
             TerminalUI.hint("no ports are forwarded", detail: "use `fend --port <port> …` to reach a dev server")
         }
 
+        // Before contacting the daemon, whose VM boots have a time limit, and
+        // before taking over Ctrl+C, so that it can interrupt the download.
+        try installGuestRuntime(paths: paths)
+
         let isTTY = isatty(STDIN_FILENO) != 0
         SignalState.shared.startForwarding(isTTY: isTTY)
 

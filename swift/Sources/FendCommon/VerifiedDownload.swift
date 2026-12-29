@@ -2,18 +2,29 @@ import CryptoKit
 import Foundation
 
 /// Fetch `url` into `destination`. Redirects may not leave HTTPS.
-func downloadFile(from url: URL, to destination: URL) throws {
-    let curl = Process()
-    curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    curl.arguments = [
+///
+/// Pass `showProgress` for large files: it lets curl report progress and errors
+/// to the user, and retries if the connection breaks.
+func downloadFile(from url: URL, to destination: URL, showProgress: Bool = false) throws {
+    var arguments = [
         "--proto", "=https",
         "--proto-redir", "=https",
-        "-fsSL",
-        "-o", destination.path,
-        url.absoluteString,
+        "--tlsv1.2",
+        "--fail", "--location", "--show-error",
     ]
+    if showProgress {
+        arguments += ["--retry", "5", "--retry-all-errors", "--retry-delay", "2"]
+    }
+    // The progress bar would fill a log file with garbage.
+    let canDrawProgress = showProgress && isatty(STDERR_FILENO) != 0
+    arguments.append(canDrawProgress ? "--progress-bar" : "--silent")
+    arguments += ["--output", destination.path, url.absoluteString]
+
+    let curl = Process()
+    curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+    curl.arguments = arguments
     curl.standardOutput = FileHandle.nullDevice
-    curl.standardError = FileHandle.nullDevice
+    curl.standardError = showProgress ? FileHandle.standardError : FileHandle.nullDevice
     try curl.run()
     curl.waitUntilExit()
     guard curl.terminationStatus == 0 else {
@@ -39,8 +50,13 @@ func verifyChecksum(of file: URL, named fileName: String, checksums: String) thr
     guard let expected = expectedChecksum(for: fileName, in: checksums) else {
         throw FendError.checksumMismatch("SHASUMS256.txt has no entry for \(fileName)")
     }
+    try verifyChecksum(of: file, named: fileName, expected: expected)
+}
+
+/// Throw unless `expected` is the SHA-256 of `file`, in hexadecimal.
+func verifyChecksum(of file: URL, named fileName: String, expected: String) throws {
     let actual = try sha256Hex(of: file)
-    guard actual == expected else {
+    guard actual == expected.lowercased() else {
         throw FendError.checksumMismatch("\(fileName): expected \(expected), got \(actual)")
     }
 }

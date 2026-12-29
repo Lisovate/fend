@@ -93,8 +93,8 @@ public final class VMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Se
                 guard Date() < deadline else {
                     throw FendError.timeout(
                         "guest agent not ready after \(Int(timeout))s: \(error.localizedDescription). "
-                            + "If the runtime predates guest authentication, delete \(paths.rootfsImagePath.path) "
-                            + "and run scripts/prepare-runtime.sh again"
+                            + "If this keeps happening, reinstall the runtime with "
+                            + "`\(RuntimeBootstrap.setupCommand) --force`"
                     )
                 }
                 try await Task.sleep(nanoseconds: 200_000_000)
@@ -196,18 +196,26 @@ public final class VMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Se
     }
 
     private func boot() async throws {
-        let kernel = try runtimeFile(paths.runtimeDir.appendingPathComponent("vmlinuz"))
-        let initrd = try runtimeFile(paths.runtimeDir.appendingPathComponent("initrd"))
-        let baseRootfs = try runtimeFile(paths.rootfsImagePath)
+        // Fail fast before downloading Node/Bun if runtime isn't installed.
+        try requireRuntime()
 
         // Both install into the shared tools directory if needed.
         _ = try resolveNodeRuntime(config: config, projectDir: projectDir, paths: paths)
         _ = try resolveBunRuntime(config: config, projectDir: projectDir, paths: paths)
 
-        let disks = try createBootDirectory()
-        try disks.populate(baseRootfs: baseRootfs, token: authToken)
-
-        let configuration = try makeConfiguration(kernel: kernel, initrd: initrd, disks: disks)
+        // Hold the shared runtime lock across readiness re-check, APFS rootfs
+        // clone, and VZ configuration so a concurrent `fend setup --force`
+        // cannot pair a new kernel with an old rootfs.
+        let configuration = try RuntimeBootstrap.withReadLock(paths) {
+            try requireRuntime()
+            let disks = try createBootDirectory()
+            try disks.populate(baseRootfs: paths.rootfsImagePath, token: authToken)
+            return try makeConfiguration(
+                kernel: paths.runtimeDir.appendingPathComponent("vmlinuz"),
+                initrd: paths.runtimeDir.appendingPathComponent("initrd"),
+                disks: disks
+            )
+        }
         try startConsoleLog()
 
         let machine = VZVirtualMachine(configuration: configuration, queue: vmQueue)
@@ -238,13 +246,24 @@ public final class VMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Se
         }
     }
 
-    private func runtimeFile(_ url: URL) throws -> URL {
-        guard FileManager.default.fileExists(atPath: url.path) else {
+    /// Throw unless the guest runtime is ready. It is never installed here: that
+    /// takes minutes, while a client is waiting for the VM. The CLI does it.
+    private func requireRuntime() throws {
+        switch RuntimeBootstrap.status(of: paths) {
+        case .ready:
+            return
+        case .missing:
             throw FendError.missingRuntime(
-                "\(url.lastPathComponent) not found at \(url.path). Run: scripts/prepare-runtime.sh"
+                "The guest runtime is not installed. Run `\(RuntimeBootstrap.setupCommand)`"
+            )
+        case .outdated(let found):
+            // A daemon started before an upgrade still expects the old runtime.
+            throw FendError.missingRuntime(
+                "The guest runtime (\(found)) doesn't match this fend "
+                    + "(version \(RuntimeManifest.runtimeVersion), schema \(RuntimeManifest.schemaVersion)). "
+                    + "Run `\(RuntimeBootstrap.setupCommand)`, or `fend daemon stop` if you just upgraded fend"
             )
         }
-        return url
     }
 
     private func createBootDirectory() throws -> BootDirectory {
