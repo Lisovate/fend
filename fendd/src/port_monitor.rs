@@ -1,12 +1,18 @@
 use crate::protocol::*;
-use crate::vsock::{VsockListener, VsockStream};
+use crate::server::{self, ConnectionGuard, ConnectionLimit};
+use crate::subscribers::{self, Subscribers, MAX_EVENT_SUBSCRIBERS};
+use crate::vsock::VsockStream;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Combined port monitor state (Phase 2D fix: single lock for both fields).
+static EVENT_CONNECTIONS: ConnectionLimit = ConnectionLimit::new(MAX_EVENT_SUBSCRIBERS);
+
+/// Guarded by one lock so new subscribers can't miss or double-count a change.
+#[derive(Default)]
 struct PortMonitorState {
     known_ports: HashSet<u16>,
-    subscribers: Vec<VsockStream>,
+    subscribers: Subscribers,
 }
 
 type SharedState = Arc<Mutex<PortMonitorState>>;
@@ -15,107 +21,61 @@ type SharedState = Arc<Mutex<PortMonitorState>>;
 /// 1. A polling thread that scans /proc/net/tcp every 2 seconds
 /// 2. A vsock listener on port 1025 for event subscribers
 pub fn start() {
-    let state: SharedState = Arc::new(Mutex::new(PortMonitorState {
-        known_ports: HashSet::new(),
-        subscribers: Vec::new(),
-    }));
+    let state = SharedState::default();
 
-    let s1 = state.clone();
-    std::thread::spawn(move || poll_loop(s1));
+    let poll_state = state.clone();
+    std::thread::spawn(move || poll_loop(poll_state));
 
-    let s2 = state.clone();
-    std::thread::spawn(move || event_listener(s2));
+    server::start_background(
+        VSOCK_PORT_EVENTS,
+        "port monitor",
+        &EVENT_CONNECTIONS,
+        move |conn, guard| subscribe(&state, conn, guard),
+    );
 }
 
 /// Poll /proc/net/tcp every 2 seconds and notify subscribers of changes.
 fn poll_loop(state: SharedState) {
-    let mut prev = HashSet::new();
-
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-
+        std::thread::sleep(Duration::from_secs(2));
         let current = scan_listening_ports();
 
-        let opened: Vec<u16> = current.difference(&prev).copied().collect();
-        let closed: Vec<u16> = prev.difference(&current).copied().collect();
+        let mut state = state.lock().unwrap();
+        state.subscribers.prune_closed();
 
-        if !opened.is_empty() || !closed.is_empty() {
-            let mut s = state.lock().unwrap();
-            s.known_ports = current.clone();
-
-            let mut dead = Vec::new();
-            for (i, sub) in s.subscribers.iter_mut().enumerate() {
-                for &port in &opened {
-                    if send_port_event(sub, port, "opened").is_err() {
-                        dead.push(i);
-                        break;
-                    }
-                }
-                for &port in &closed {
-                    if send_port_event(sub, port, "closed").is_err() {
-                        if !dead.contains(&i) {
-                            dead.push(i);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            for &i in dead.iter().rev() {
-                s.subscribers.swap_remove(i);
-            }
-        }
-
-        prev = current;
+        let events = port_changes(&state.known_ports, &current);
+        state.subscribers.broadcast(MessageType::PortEvent, &events);
+        state.known_ports = current;
     }
 }
 
-/// Accept event subscriber connections on vsock port 1025.
-fn event_listener(state: SharedState) {
-    let listener = match VsockListener::bind(VSOCK_PORT_EVENTS) {
-        Ok(l) => {
-            eprintln!(
-                "fendd: port monitor listening on vsock port {}",
-                VSOCK_PORT_EVENTS
-            );
-            l
-        }
-        Err(e) => {
-            eprintln!("fendd: port monitor bind failed: {}", e);
-            return;
-        }
-    };
-
-    loop {
-        match listener.accept() {
-            Ok(mut conn) => {
-                eprintln!("fendd: port event subscriber connected");
-
-                let mut s = state.lock().unwrap();
-                let ports: Vec<u16> = s.known_ports.iter().copied().collect();
-                let mut ok = true;
-                for port in ports {
-                    if send_port_event(&mut conn, port, "opened").is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-
-                if ok {
-                    s.subscribers.push(conn);
-                }
-            }
-            Err(e) => {
-                eprintln!("fendd: port event accept error: {}", e);
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
+/// Authenticate a subscriber, send it the open ports, and register it.
+fn subscribe(state: &SharedState, mut conn: VsockStream, guard: ConnectionGuard) {
+    if let Err(e) = subscribers::authenticate(&mut conn) {
+        eprintln!("fendd: port event handshake failed: {}", e);
+        return;
     }
+    eprintln!("fendd: port event subscriber connected");
+
+    let mut state = state.lock().unwrap();
+    let snapshot = port_changes(&HashSet::new(), &state.known_ports);
+    if subscribers::send_events(&mut conn, MessageType::PortEvent, &snapshot).is_ok() {
+        state.subscribers.add(conn, guard);
+    }
+}
+
+fn port_changes(previous: &HashSet<u16>, current: &HashSet<u16>) -> Vec<PortEventMsg> {
+    let event = |port: &u16, event: &str| PortEventMsg {
+        port: *port,
+        event: event.to_string(),
+    };
+    let opened = current.difference(previous).map(|p| event(p, "opened"));
+    let closed = previous.difference(current).map(|p| event(p, "closed"));
+    opened.chain(closed).collect()
 }
 
 /// Parse /proc/net/tcp format content for listening ports (state 0A = LISTEN).
-/// Extracted as a pure function for testability (Phase 3E).
-pub fn parse_listening_ports(content: &str) -> HashSet<u16> {
+fn parse_listening_ports(content: &str) -> HashSet<u16> {
     let mut ports = HashSet::new();
     for line in content.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -147,18 +107,16 @@ fn scan_listening_ports() -> HashSet<u16> {
     ports
 }
 
-fn send_port_event(stream: &mut VsockStream, port: u16, event: &str) -> std::io::Result<()> {
-    let msg = PortEventMsg {
-        port,
-        event: event.to_string(),
-    };
-    let json = serde_json::to_vec(&msg).map_err(std::io::Error::other)?;
-    write_frame(stream, MessageType::PortEvent, &json)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_port_changes_reports_opened_and_closed() {
+        let events = port_changes(&HashSet::from([80, 443]), &HashSet::from([443, 3000]));
+        let events: Vec<_> = events.iter().map(|e| (e.port, e.event.as_str())).collect();
+        assert_eq!(events, [(3000, "opened"), (80, "closed")]);
+    }
 
     #[test]
     fn test_parse_listening_ports_basic() {

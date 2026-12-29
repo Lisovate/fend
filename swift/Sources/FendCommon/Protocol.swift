@@ -14,6 +14,17 @@ public let vsockPortNetworkEvents: UInt32 = 1027
 
 // MARK: - Host → Guest Messages
 
+/// First frame on every framed guest connection (vsock 1024, 1025 and 1027).
+/// Proves the peer is the host process that booted this VM.
+public struct AuthMessage: Codable, Equatable {
+    /// 64 lowercase hex characters; see `AuthToken`.
+    public let token: String
+
+    public init(token: String) {
+        self.token = token
+    }
+}
+
 /// Command execution request sent from host CLI to guest agent.
 public struct ExecuteCommand: Codable {
     public let id: UInt64
@@ -148,24 +159,68 @@ public enum MessageType: UInt8, Codable {
     case daemonStatus = 12
     case daemonStatusResponse = 13
     case daemonStopVM = 14
+    // Guest authentication (host → guest)
+    case auth = 15
 }
 
 // MARK: - Daemon Protocol Messages
 
+/// Version of the messages below. Increase it whenever ignoring a new or changed
+/// field would be unsafe. Version 1 had neither network modes, isolation, port
+/// selection nor this number.
+public let daemonProtocolVersion = 2
+
+/// Throw unless `payload`, a daemon request or status, has our version.
+///
+/// The CLI and the daemon can differ, because a daemon outlives an update. Check
+/// before decoding the message itself, whose fields may differ as well.
+public func requireDaemonProtocolVersion(in payload: Data) throws {
+    struct Header: Decodable {
+        let protocolVersion: Int?
+    }
+    let version = try JSONDecoder().decode(Header.self, from: payload).protocolVersion ?? 1
+    guard version == daemonProtocolVersion else {
+        throw FendError.protocolError(
+            "fend and its running daemon are different versions (\(version) instead of \(daemonProtocolVersion)); "
+                + "run `fend daemon stop` and try again"
+        )
+    }
+}
+
 /// CLI → Daemon: request to run a command in a project's VM.
 public struct DaemonRunRequest: Codable {
+    public let protocolVersion: Int
     public let projectDir: String
     public let cmd: String
     public let args: [String]
     public let env: [String: String]
     public let tty: Bool
+    /// Selects the VM: a network=off run never lands in a network=on VM.
+    public let networkMode: NetworkMode
+    /// True for secret-bearing runs, which never share a VM with other runs.
+    public let isolated: Bool
+    /// Guest ports to forward to localhost while this command runs.
+    public let allowedPorts: [UInt16]
 
-    public init(projectDir: String, cmd: String, args: [String], env: [String: String], tty: Bool = false) {
+    public init(
+        projectDir: String,
+        cmd: String,
+        args: [String],
+        env: [String: String],
+        tty: Bool = false,
+        networkMode: NetworkMode,
+        isolated: Bool,
+        allowedPorts: [UInt16] = []
+    ) {
+        self.protocolVersion = daemonProtocolVersion
         self.projectDir = projectDir
         self.cmd = cmd
         self.args = args
         self.env = env
         self.tty = tty
+        self.networkMode = networkMode
+        self.isolated = isolated
+        self.allowedPorts = allowedPorts
     }
 }
 
@@ -180,9 +235,11 @@ public struct DaemonErrorMsg: Codable {
 
 /// Daemon → CLI: status response with VM info.
 public struct DaemonStatusResponse: Codable {
+    public let protocolVersion: Int
     public let vms: [VMInfo]
 
     public init(vms: [VMInfo]) {
+        self.protocolVersion = daemonProtocolVersion
         self.vms = vms
     }
 }
@@ -193,20 +250,33 @@ public struct VMInfo: Codable {
     public let state: String
     public let uptimeSeconds: Int
     public let forwardedPorts: [UInt16]
+    public let networkMode: NetworkMode
+    public let isolated: Bool
 
-    public init(projectDir: String, state: String, uptimeSeconds: Int, forwardedPorts: [UInt16]) {
+    public init(
+        projectDir: String,
+        state: String,
+        uptimeSeconds: Int,
+        forwardedPorts: [UInt16],
+        networkMode: NetworkMode,
+        isolated: Bool
+    ) {
         self.projectDir = projectDir
         self.state = state
         self.uptimeSeconds = uptimeSeconds
         self.forwardedPorts = forwardedPorts
+        self.networkMode = networkMode
+        self.isolated = isolated
     }
 }
 
-/// CLI → Daemon: request to stop a VM.
+/// CLI → Daemon: request to stop every VM belonging to a project.
 public struct DaemonStopRequest: Codable {
+    public let protocolVersion: Int
     public let projectDir: String
 
     public init(projectDir: String) {
+        self.protocolVersion = daemonProtocolVersion
         self.projectDir = projectDir
     }
 }
@@ -290,6 +360,11 @@ public enum FendError: LocalizedError {
     case connectionClosed
     case connectionError(String)
     case protocolError(String)
+    case authenticationFailed(String)
+    case invalidConfig(String)
+    case policyViolation(String)
+    case invalidVersion(String)
+    case checksumMismatch(String)
 
     public var errorDescription: String? {
         switch self {
@@ -299,6 +374,11 @@ public enum FendError: LocalizedError {
         case .connectionClosed: return "Connection closed"
         case .connectionError(let msg): return msg
         case .protocolError(let msg): return "Protocol error: \(msg)"
+        case .authenticationFailed(let msg): return "Authentication failed: \(msg)"
+        case .invalidConfig(let msg): return "Invalid configuration: \(msg)"
+        case .policyViolation(let msg): return "Blocked by host policy: \(msg)"
+        case .invalidVersion(let msg): return "Invalid runtime version: \(msg)"
+        case .checksumMismatch(let msg): return "Checksum verification failed: \(msg)"
         }
     }
 }
@@ -313,6 +393,7 @@ private func readExactData(fd: Int32, count: Int) throws -> Data {
         while offset < count {
             let n = Darwin.read(fd, base + offset, count - offset)
             if n < 0 {
+                if errno == EINTR { continue }
                 throw FendError.connectionError("read: \(String(cString: strerror(errno)))")
             }
             if n == 0 {
@@ -324,12 +405,14 @@ private func readExactData(fd: Int32, count: Int) throws -> Data {
     return data
 }
 
-private func writeAllData(fd: Int32, data: Data) throws {
+/// Write every byte of `data` to `fd`, retrying short and interrupted writes.
+public func writeAllData(fd: Int32, data: Data) throws {
     try data.withUnsafeBytes { rawPtr in
         guard let base = rawPtr.baseAddress else { return }
         var offset = 0
         while offset < data.count {
             let n = Darwin.write(fd, base + offset, data.count - offset)
+            if n < 0, errno == EINTR { continue }
             if n <= 0 {
                 throw FendError.connectionError("write: \(String(cString: strerror(errno)))")
             }

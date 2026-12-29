@@ -5,102 +5,74 @@
 //! stream so the host can persist them in the structured audit log.
 
 use crate::protocol::*;
-use crate::vsock::{VsockListener, VsockStream};
+use crate::server::{self, ConnectionGuard, ConnectionLimit};
+use crate::subscribers::{self, Subscribers, MAX_EVENT_SUBSCRIBERS};
+use crate::vsock::VsockStream;
 use std::collections::HashSet;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static EVENT_CONNECTIONS: ConnectionLimit = ConnectionLimit::new(MAX_EVENT_SUBSCRIBERS);
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 struct Conn {
     remote: String,
     port: u16,
-    state: String,
+    state: &'static str,
 }
 
-struct NetworkMonitorState {
-    known_connections: HashSet<Conn>,
-    subscribers: Vec<VsockStream>,
-}
-
-type SharedState = Arc<Mutex<NetworkMonitorState>>;
+type SharedSubscribers = Arc<Mutex<Subscribers>>;
 
 pub fn start() {
-    let state: SharedState = Arc::new(Mutex::new(NetworkMonitorState {
-        known_connections: HashSet::new(),
-        subscribers: Vec::new(),
-    }));
+    let subscribers = SharedSubscribers::default();
 
-    let poll_state = state.clone();
-    std::thread::spawn(move || poll_loop(poll_state));
+    let poll_subscribers = subscribers.clone();
+    std::thread::spawn(move || poll_loop(poll_subscribers));
 
-    let listener_state = state.clone();
-    std::thread::spawn(move || event_listener(listener_state));
+    server::start_background(
+        VSOCK_PORT_NETWORK_EVENTS,
+        "network monitor",
+        &EVENT_CONNECTIONS,
+        move |conn, guard| subscribe(&subscribers, conn, guard),
+    );
 }
 
-fn poll_loop(state: SharedState) {
+fn poll_loop(subscribers: SharedSubscribers) {
     let mut seen: HashSet<Conn> = HashSet::new();
 
     loop {
         std::thread::sleep(Duration::from_secs(2));
         let current = scan_connections();
 
-        let opened: Vec<Conn> = current.difference(&seen).cloned().collect();
-        if !opened.is_empty() {
-            let mut s = state.lock().unwrap();
-            s.known_connections = current.clone();
-
-            let mut dead = Vec::new();
-            for (i, sub) in s.subscribers.iter_mut().enumerate() {
-                for conn in &opened {
-                    eprintln!(
-                        "fendd: net connect {}:{} ({})",
-                        conn.remote, conn.port, conn.state
-                    );
-                    if send_network_event(sub, conn).is_err() {
-                        dead.push(i);
-                        break;
-                    }
-                }
-            }
-
-            for &i in dead.iter().rev() {
-                s.subscribers.swap_remove(i);
-            }
-        } else {
-            state.lock().unwrap().known_connections = current.clone();
+        let mut events = Vec::new();
+        for conn in current.difference(&seen) {
+            eprintln!(
+                "fendd: net connect {}:{} ({})",
+                conn.remote, conn.port, conn.state
+            );
+            events.push(NetworkEventMsg {
+                remote: conn.remote.clone(),
+                port: conn.port,
+                state: conn.state.to_string(),
+            });
         }
+
+        let mut subscribers = subscribers.lock().unwrap();
+        subscribers.prune_closed();
+        subscribers.broadcast(MessageType::NetworkEvent, &events);
         seen = current;
     }
 }
 
-fn event_listener(state: SharedState) {
-    let listener = match VsockListener::bind(VSOCK_PORT_NETWORK_EVENTS) {
-        Ok(l) => {
-            eprintln!(
-                "fendd: network monitor listening on vsock port {}",
-                VSOCK_PORT_NETWORK_EVENTS
-            );
-            l
-        }
-        Err(e) => {
-            eprintln!("fendd: network monitor bind failed: {}", e);
-            return;
-        }
-    };
-
-    loop {
-        match listener.accept() {
-            Ok(conn) => {
-                eprintln!("fendd: network event subscriber connected");
-                state.lock().unwrap().subscribers.push(conn);
-            }
-            Err(e) => {
-                eprintln!("fendd: network event accept error: {}", e);
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
+fn subscribe(subscribers: &SharedSubscribers, mut conn: VsockStream, guard: ConnectionGuard) {
+    if let Err(e) = subscribers::authenticate(&mut conn) {
+        eprintln!("fendd: network event handshake failed: {}", e);
+        return;
     }
+    eprintln!("fendd: network event subscriber connected");
+    subscribers.lock().unwrap().add(conn, guard);
 }
 
 fn scan_connections() -> HashSet<Conn> {
@@ -125,13 +97,11 @@ fn collect(data: &str, v6: bool, out: &mut HashSet<Conn>) {
             continue;
         }
 
-        // "st" is the 4th column, hex state code.
         let state = match parts[3] {
             "01" => "established",
             "02" => "syn_sent",
             _ => continue,
         };
-        // 01 = ESTABLISHED, 02 = SYN_SENT — both indicate a live outbound attempt.
 
         let rem = parts[2]; // e.g. "0100007F:1F90"
         let (ip_hex, port_hex) = match rem.split_once(':') {
@@ -151,15 +121,28 @@ fn collect(data: &str, v6: bool, out: &mut HashSet<Conn>) {
         };
         if let Some(ip) = ip {
             // Skip loopback — noisy and not a real exfil signal.
-            if ip.starts_with("127.") || ip == "::1" || ip.starts_with("0.0.0.0") {
+            if is_local_address(&ip) {
                 continue;
             }
             out.insert(Conn {
                 remote: ip,
                 port,
-                state: state.to_string(),
+                state,
             });
         }
+    }
+}
+
+/// Whether an address is loopback or unspecified, in any textual form and
+/// including IPv4-mapped IPv6.
+fn is_local_address(ip: &str) -> bool {
+    let is_local_v4 = |v4: Ipv4Addr| v4.is_loopback() || v4.is_unspecified();
+    match ip.parse() {
+        Ok(IpAddr::V4(v4)) => is_local_v4(v4),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(is_local_v4)
+        }
+        Err(_) => false,
     }
 }
 
@@ -194,16 +177,6 @@ fn parse_v6(hex: &str) -> Option<String> {
     Some(parts.join(":"))
 }
 
-fn send_network_event(stream: &mut VsockStream, conn: &Conn) -> std::io::Result<()> {
-    let msg = NetworkEventMsg {
-        remote: conn.remote.clone(),
-        port: conn.port,
-        state: conn.state.clone(),
-    };
-    let json = serde_json::to_vec(&msg).map_err(std::io::Error::other)?;
-    write_frame(stream, MessageType::NetworkEvent, &json)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,7 +191,7 @@ mod tests {
         assert!(out.contains(&Conn {
             remote: "93.184.216.34".to_string(),
             port: 443,
-            state: "established".to_string(),
+            state: "established",
         }));
     }
 
@@ -232,7 +205,7 @@ mod tests {
         assert!(out.contains(&Conn {
             remote: "8.8.8.8".to_string(),
             port: 53,
-            state: "syn_sent".to_string(),
+            state: "syn_sent",
         }));
     }
 
@@ -243,5 +216,50 @@ mod tests {
         collect(content, false, &mut out);
 
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_collect_skips_ipv6_loopback() {
+        // ::1, ::ffff:127.0.0.1 and :: as the kernel prints them.
+        for remote in [
+            "00000000000000000000000001000000",
+            "0000000000000000FFFF00000100007F",
+            "00000000000000000000000000000000",
+        ] {
+            let content = format!("header\n   0: {remote}:A1B2 {remote}:0BB8 01\n");
+            let mut out = HashSet::new();
+            collect(&content, true, &mut out);
+            assert!(out.is_empty(), "{remote} was reported as {out:?}");
+        }
+    }
+
+    #[test]
+    fn test_collect_reports_public_ipv6() {
+        let content = "header\n   0: 0:A1B2 60480120000060480000000088880000:01BB 01\n";
+        let mut out = HashSet::new();
+        collect(content, true, &mut out);
+
+        assert!(out.contains(&Conn {
+            remote: "2001:4860:4860:0000:0000:0000:0000:8888".to_string(),
+            port: 443,
+            state: "established",
+        }));
+    }
+
+    #[test]
+    fn test_is_local_address_handles_all_loopback_forms() {
+        for ip in [
+            "::1",
+            "0000:0000:0000:0000:0000:0000:0000:0001",
+            "0000:0000:0000:0000:0000:FFFF:7F00:0001",
+            "127.0.0.1",
+            "127.8.8.8",
+            "0.0.0.0",
+        ] {
+            assert!(is_local_address(ip), "{ip}");
+        }
+        for ip in ["8.8.8.8", "2001:4860:4860::8888", "::2", "not an ip"] {
+            assert!(!is_local_address(ip), "{ip}");
+        }
     }
 }

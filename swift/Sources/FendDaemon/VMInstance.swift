@@ -2,8 +2,10 @@ import Foundation
 @preconcurrency import Virtualization
 import FendCommon
 
-/// Represents a single VM instance backed by Apple Virtualization.framework.
-/// Thread-safe: state, isReady, lastUsed protected by stateLock (Phase 2A/2E/2F).
+/// A single boot of a Linux guest, backed by Apple Virtualization.framework.
+///
+/// An instance is never restarted: its auth token and rootfs clone exist for
+/// one boot only and are destroyed when the VM stops.
 public final class VMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     public enum State: String {
         case booting
@@ -13,323 +15,460 @@ public final class VMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Se
         case error
     }
 
+    public let key: VMKey
+    /// Canonical project path; the guest mounts the workspace at the same path.
     public let projectDir: URL
-    public let startTime: Date
-
-    // Thread-safe state (Phase 2A/2E/2F)
-    private let stateLock = NSLock()
-    private var _state: State = .stopped
-    private var _isReady = false
-    private var _lastUsed: Date
-
-    public var state: State {
-        get { stateLock.withLock { _state } }
-        set { stateLock.withLock { _state = newValue } }
-    }
-
-    public var isReady: Bool {
-        get { stateLock.withLock { _isReady } }
-        set { stateLock.withLock { _isReady = newValue } }
-    }
-
-    public var lastUsed: Date {
-        get { stateLock.withLock { _lastUsed } }
-        set { stateLock.withLock { _lastUsed = newValue } }
-    }
-
-    public private(set) var portForwarder: PortForwarder?
+    public let startTime = Date()
 
     private let config: FendConfig
     private let paths: FendPaths
-    private var vm: VZVirtualMachine?
+    /// Must not leave this class: whoever holds it can run commands in the guest.
+    private let authToken: AuthToken
     private let vmQueue = DispatchQueue(label: "sh.fend.vm")
 
-    /// Pipes for serial console I/O. Must be retained for VM lifetime.
-    private let consoleReadPipe = Pipe()
-    private let consoleWritePipe = Pipe()
+    // Pipes for serial console I/O. Must be retained for the VM's lifetime.
+    private let consoleInput = Pipe()
+    private let consoleOutput = Pipe()
 
-    /// Path to the per-project rootfs clone used by this VM.
-    private var projectRootfsURL: URL?
+    /// Guards the mutable properties below.
+    private let lock = NSLock()
+    private var _state: State = .booting
+    private var machine: VZVirtualMachine?
+    private var bootDirectory: BootDirectory?
+    private var forwarders: [PortForwarder] = []
 
-    public init(projectDir: URL, config: FendConfig, paths: FendPaths) throws {
-        self.projectDir = projectDir
+    public init(key: VMKey, config: FendConfig, paths: FendPaths) throws {
+        self.key = key
+        self.projectDir = URL(fileURLWithPath: key.canonicalPath, isDirectory: true)
         self.config = config
         self.paths = paths
-        self.startTime = Date()
-        self._lastUsed = Date()
+        self.authToken = try AuthToken.generate()
         super.init()
     }
 
-    /// Boot the VM using Apple Virtualization.framework.
+    deinit {
+        consoleOutput.fileHandleForReading.readabilityHandler = nil
+        bootDirectory?.remove()
+        if let machine {
+            // Can't wait here: the last reference may be dropped on vmQueue.
+            vmQueue.async { machine.stop { _ in } }
+        }
+    }
+
+    public var state: State {
+        lock.withLock { _state }
+    }
+
+    /// False once the VM has stopped or failed; it can't be used again.
+    public var isUsable: Bool {
+        switch state {
+        case .booting, .running, .paused: return true
+        case .stopped, .error: return false
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    /// Boot the VM. Anything created for the boot is removed if it fails.
     public func start() async throws {
-        state = .booting
-
-        let kernelURL = paths.runtimeDir.appendingPathComponent("vmlinuz")
-        let initrdURL = paths.runtimeDir.appendingPathComponent("initrd")
-
-        guard FileManager.default.fileExists(atPath: kernelURL.path) else {
-            throw FendError.missingRuntime("Kernel not found at \(kernelURL.path). Run: scripts/prepare-runtime.sh")
+        do {
+            try await boot()
+        } catch {
+            shutDown(finalState: .error)
+            throw error
         }
-        guard FileManager.default.fileExists(atPath: initrdURL.path) else {
-            throw FendError.missingRuntime("Initrd not found at \(initrdURL.path). Run: scripts/prepare-runtime.sh")
-        }
+    }
 
-        let rootfsURL = paths.rootfsImagePath
-        guard FileManager.default.fileExists(atPath: rootfsURL.path) else {
-            throw FendError.missingRuntime("rootfs.img not found at \(rootfsURL.path). Run: scripts/prepare-runtime.sh")
-        }
-
-        // Create per-project APFS clone of rootfs.img
-        let projectHash = FendPaths.projectHash(for: projectDir)
-        let clonedRootfs = paths.projectRootfsPath(hash: projectHash)
-        let cloneDir = clonedRootfs.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: cloneDir, withIntermediateDirectories: true)
-
-        if !FileManager.default.fileExists(atPath: clonedRootfs.path) {
-            let result = Darwin.clonefile(
-                rootfsURL.path,
-                clonedRootfs.path,
-                0
-            )
-            if result != 0 {
-                try FileManager.default.copyItem(at: rootfsURL, to: clonedRootfs)
-            }
-        }
-        self.projectRootfsURL = clonedRootfs
-
-        // Sidecar that lets the GC pass reverse the project hash back to a path.
-        let projectPathFile = paths.projectPathFile(hash: projectHash)
-        try? projectDir.standardizedFileURL.path.write(
-            to: projectPathFile, atomically: true, encoding: .utf8
-        )
-
-        // Resolve runtimes
-        let _ = try resolveNodeRuntime(config: config, projectDir: projectDir, paths: paths)
-        let _ = try? resolveBunRuntime(config: config, projectDir: projectDir, paths: paths)
-
-        // Boot loader
-        let bootloader = VZLinuxBootLoader(kernelURL: kernelURL)
-        bootloader.initialRamdiskURL = initrdURL
-        let epoch = Int(Date().timeIntervalSince1970)
-        let cwdB64 = Data(projectDir.path.utf8).base64EncodedString()
-        bootloader.commandLine = "console=hvc0 quiet fend.epoch=\(epoch) fend.cwd=\(cwdB64)"
-
-        // Serial console
-        let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
-        serialPort.attachment = VZFileHandleSerialPortAttachment(
-            fileHandleForReading: consoleWritePipe.fileHandleForReading,
-            fileHandleForWriting: consoleReadPipe.fileHandleForWriting
-        )
-
-        // Network
-        let networkDevice = VZVirtioNetworkDeviceConfiguration()
-        networkDevice.attachment = VZNATNetworkDeviceAttachment()
-
-        // VirtioFS — project directory
-        let projectShare = VZSharedDirectory(url: projectDir, readOnly: false)
-        let projectFS = VZVirtioFileSystemDeviceConfiguration(tag: "workspace")
-        projectFS.share = VZSingleDirectoryShare(directory: projectShare)
-
-        // VirtioFS — npm cache
-        let npmCacheDir = paths.cacheDir.appendingPathComponent("npm")
-        try FileManager.default.createDirectory(at: npmCacheDir, withIntermediateDirectories: true)
-        let cacheShare = VZSharedDirectory(url: npmCacheDir, readOnly: false)
-        let cacheFS = VZVirtioFileSystemDeviceConfiguration(tag: "cache")
-        cacheFS.share = VZSingleDirectoryShare(directory: cacheShare)
-
-        // VirtioFS — tools
-        let toolsShare = VZSharedDirectory(url: paths.toolsDir, readOnly: true)
-        let toolsFS = VZVirtioFileSystemDeviceConfiguration(tag: "tools")
-        toolsFS.share = VZSingleDirectoryShare(directory: toolsShare)
-
-        // Claude Code credentials are NEVER staged into the sandbox automatically.
-        // If the user wants Claude inside the sandbox, `fend claude …` injects
-        // CLAUDE_CODE_OAUTH_TOKEN via env only — no config files touch the VM FS.
-        let dirShares: [VZVirtioFileSystemDeviceConfiguration] = [projectFS, cacheFS, toolsFS]
-
-        // Block device
-        let diskAttachment = try VZDiskImageStorageDeviceAttachment(url: clonedRootfs, readOnly: false)
-        let blockDevice = VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)
-
-        // Vsock
-        let socketConfig = VZVirtioSocketDeviceConfiguration()
-
-        // Assemble VM configuration
-        let vmConfig = VZVirtualMachineConfiguration()
-        vmConfig.bootLoader = bootloader
-        vmConfig.cpuCount = max(config.vm.cpus, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
-        vmConfig.memorySize = max(config.vm.memoryMB * 1024 * 1024, VZVirtualMachineConfiguration.minimumAllowedMemorySize)
-        vmConfig.serialPorts = [serialPort]
-        vmConfig.networkDevices = [networkDevice]
-        vmConfig.storageDevices = [blockDevice]
-        vmConfig.directorySharingDevices = dirShares
-        vmConfig.socketDevices = [socketConfig]
-        vmConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-        vmConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
-
-        try vmConfig.validate()
-
-        // Tee VM console output into a per-project log file so fendd
-        // diagnostics (network events, mount failures, etc.) are visible
-        // without streaming them back to the user's terminal by default.
-        let vmLogDir = paths.logsDir.appendingPathComponent(projectHash)
-        try? FileManager.default.createDirectory(at: vmLogDir, withIntermediateDirectories: true)
-        let vmLogPath = vmLogDir.appendingPathComponent("vm.log")
-        let vmLogFd = open(vmLogPath.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
-        consoleReadPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            if vmLogFd >= 0 {
-                data.withUnsafeBytes { buf in
-                    _ = Darwin.write(vmLogFd, buf.baseAddress, data.count)
+    /// Wait until fendd accepts our token and reports that it can run commands.
+    public func waitForReady(timeout: TimeInterval = 15) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            do {
+                try await GuestConnection.open(to: self).close()
+                return
+            } catch {
+                guard state == .running else {
+                    throw FendError.connectionError("VM stopped while booting; see \(consoleLogURL.path)")
                 }
+                guard Date() < deadline else {
+                    throw FendError.timeout(
+                        "guest agent not ready after \(Int(timeout))s: \(error.localizedDescription). "
+                            + "If the runtime predates guest authentication, delete \(paths.rootfsImagePath.path) "
+                            + "and run scripts/prepare-runtime.sh again"
+                    )
+                }
+                try await Task.sleep(nanoseconds: 200_000_000)
             }
         }
+    }
 
-        // Create and start the VM on the dedicated queue
-        let virtualMachine: VZVirtualMachine = try await withCheckedThrowingContinuation { continuation in
-            vmQueue.async {
-                let machine = VZVirtualMachine(configuration: vmConfig, queue: self.vmQueue)
-                machine.delegate = self
-                continuation.resume(returning: machine)
-            }
-        }
-        self.vm = virtualMachine
-
+    public func pause() async throws {
+        guard let machine = lock.withLock({ _state == .running ? self.machine : nil }) else { return }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             vmQueue.async {
-                virtualMachine.start { result in
-                    switch result {
-                    case .success:
-                        self.state = .running
-                        continuation.resume()
-                    case .failure(let error):
-                        self.state = .error
-                        continuation.resume(throwing: error)
+                machine.pause { result in
+                    if case .success = result {
+                        self.transition(from: .running, to: .paused)
                     }
-                }
-            }
-        }
-    }
-
-    /// Wait for fendd to be reachable over vsock. Probes the command port
-    /// until it accepts, then disconnects — the real connection happens in
-    /// the next `connectToGuest` call from the daemon/direct run path.
-    public func waitForReady(timeout: TimeInterval = 15) async throws {
-        if isReady { return }
-
-        let deadline = Date().addingTimeInterval(timeout)
-        var lastError: Error?
-
-        while Date() < deadline {
-            do {
-                let probe = try await connectToGuest(port: vsockPort)
-                // Force release — dropping the reference closes the underlying fd.
-                _ = probe
-                isReady = true
-                break
-            } catch {
-                lastError = error
-                try await Task.sleep(nanoseconds: 200_000_000) // 200ms
-            }
-        }
-
-        if !isReady {
-            let detail = lastError.map { String(describing: $0) } ?? "no successful connect"
-            throw FendError.timeout("fendd vsock unreachable after \(Int(timeout))s: \(detail)")
-        }
-
-        // Start port forwarding monitor
-        if portForwarder == nil {
-            let pf = PortForwarder(vm: self)
-            portForwarder = pf
-            pf.startMonitoring()
-        }
-    }
-
-    /// Connect to the guest agent (fendd) over vsock.
-    public func connectToGuest(port: UInt32) async throws -> VZVirtioSocketConnection {
-        guard state == .running, let vm else {
-            throw FendError.vmNotRunning
-        }
-
-        guard let device = vm.socketDevices.first as? VZVirtioSocketDevice else {
-            throw FendError.vmNotRunning
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            vmQueue.async {
-                device.connect(toPort: port) { result in
                     continuation.resume(with: result)
                 }
             }
         }
     }
 
-    /// Pause the VM.
-    public func pause() async throws {
-        guard state == .running, let vm else { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            vmQueue.async {
-                vm.pause { result in
-                    switch result {
-                    case .success:
-                        self.state = .paused
-                        continuation.resume()
-                    case .failure(let error):
-                        continuation.resume(throwing: error)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Resume a paused VM.
+    /// Resume a paused VM. Does nothing if it is already running.
     public func resume() async throws {
-        guard state == .paused, let vm else { return }
+        let (state, current) = lock.withLock { (_state, self.machine) }
+        if state == .running { return }
+        guard state == .paused, let machine = current else {
+            throw FendError.vmNotRunning
+        }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             vmQueue.async {
-                vm.resume { result in
-                    switch result {
-                    case .success:
-                        self.state = .running
-                        continuation.resume()
-                    case .failure(let error):
-                        continuation.resume(throwing: error)
+                machine.resume { result in
+                    if case .success = result {
+                        self.transition(from: .paused, to: .running)
                     }
+                    continuation.resume(with: result)
                 }
             }
         }
     }
 
-    /// Force-stop the VM immediately.
+    /// Stop the VM immediately and delete its disks. Safe to call repeatedly.
+    /// Must not be called on `vmQueue`.
     public func forceStop() {
-        portForwarder?.stopAll()
-        portForwarder = nil
+        shutDown(finalState: .stopped)
+    }
 
-        guard let vm else { return }
-        vmQueue.async {
-            do {
-                try vm.requestStop()
-            } catch {
-                // VM may already be stopped
-            }
-        }
-        state = .stopped
-        consoleReadPipe.fileHandleForReading.readabilityHandler = nil
-        self.vm = nil
+    // MARK: - Guest connections
+
+    /// Open an authenticated connection to one of fendd's framed ports.
+    func openStream(port: UInt32) async throws -> VZVirtioSocketConnection {
+        let payload = try JSONEncoder().encode(AuthMessage(token: authToken.hex))
+        return try await connect(toPort: port, sending: FramedMessage(type: .auth, payload: payload).encode())
+    }
+
+    /// Open a raw byte stream to a TCP port inside the guest.
+    func openPortForward(guestPort: UInt16) async throws -> VZVirtioSocketConnection {
+        try await connect(toPort: vsockPortForward, sending: authToken.portForwardPreamble(port: guestPort))
+    }
+
+    // MARK: - Port forwarding
+
+    /// Forward `ports` to localhost whenever the guest listens on them, until
+    /// `stopForwarding` is called or the VM stops.
+    public func startForwarding(ports: [UInt16]) -> PortForwarder {
+        let forwarder = PortForwarder(vm: self, allowedPorts: Set(ports))
+        lock.withLock { forwarders.append(forwarder) }
+        forwarder.start()
+        return forwarder
+    }
+
+    public func stopForwarding(_ forwarder: PortForwarder) {
+        lock.withLock { forwarders.removeAll { $0 === forwarder } }
+        forwarder.stop()
+    }
+
+    /// Guest ports currently reachable on localhost.
+    public var forwardedPorts: [UInt16] {
+        let active = lock.withLock { forwarders }
+        return Set(active.flatMap(\.forwardedPorts)).sorted()
     }
 
     // MARK: - VZVirtualMachineDelegate
 
     public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        state = .stopped
-        consoleReadPipe.fileHandleForReading.readabilityHandler = nil
+        machineDidStop(finalState: .stopped)
     }
 
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        state = .error
-        consoleReadPipe.fileHandleForReading.readabilityHandler = nil
-        fputs("fend: vm error — \(error.localizedDescription)\n", stderr)
+        fputs("fend: vm error: \(error.localizedDescription)\n", stderr)
+        machineDidStop(finalState: .error)
     }
+
+    // MARK: - Boot
+
+    private var projectHash: String { FendPaths.projectHash(for: projectDir) }
+
+    private var consoleLogURL: URL {
+        paths.logsDir.appendingPathComponent(projectHash).appendingPathComponent("vm.log")
+    }
+
+    private func boot() async throws {
+        let kernel = try runtimeFile(paths.runtimeDir.appendingPathComponent("vmlinuz"))
+        let initrd = try runtimeFile(paths.runtimeDir.appendingPathComponent("initrd"))
+        let baseRootfs = try runtimeFile(paths.rootfsImagePath)
+
+        // Both install into the shared tools directory if needed.
+        _ = try resolveNodeRuntime(config: config, projectDir: projectDir, paths: paths)
+        _ = try resolveBunRuntime(config: config, projectDir: projectDir, paths: paths)
+
+        let disks = try createBootDirectory()
+        try disks.populate(baseRootfs: baseRootfs, token: authToken)
+
+        let configuration = try makeConfiguration(kernel: kernel, initrd: initrd, disks: disks)
+        try startConsoleLog()
+
+        let machine = VZVirtualMachine(configuration: configuration, queue: vmQueue)
+        let shouldStart = lock.withLock { () -> Bool in
+            guard _state == .booting else { return false }
+            self.machine = machine
+            return true
+        }
+        guard shouldStart else { throw FendError.vmNotRunning }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            vmQueue.async {
+                machine.delegate = self
+                machine.start { result in
+                    switch result {
+                    case .success where self.transition(from: .booting, to: .running):
+                        continuation.resume()
+                    case .success:
+                        // Stopped while starting, when the machine can't be
+                        // stopped yet.
+                        machine.stop { _ in }
+                        continuation.resume(throwing: FendError.vmNotRunning)
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+
+    private func runtimeFile(_ url: URL) throws -> URL {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw FendError.missingRuntime(
+                "\(url.lastPathComponent) not found at \(url.path). Run: scripts/prepare-runtime.sh"
+            )
+        }
+        return url
+    }
+
+    private func createBootDirectory() throws -> BootDirectory {
+        let directory = try BootDirectory.create(in: paths.projectStateDir(hash: projectHash))
+        lock.withLock { bootDirectory = directory }
+
+        // Lets the GC pass map the project hash back to a path.
+        try key.canonicalPath.write(
+            to: paths.projectPathFile(hash: projectHash), atomically: true, encoding: .utf8
+        )
+        return directory
+    }
+
+    private func makeConfiguration(
+        kernel: URL,
+        initrd: URL,
+        disks: BootDirectory
+    ) throws -> VZVirtualMachineConfiguration {
+        let bootLoader = VZLinuxBootLoader(kernelURL: kernel)
+        bootLoader.initialRamdiskURL = initrd
+        // Every guest process can read the command line, so it only says that
+        // authentication is required. The token itself is on the auth disk.
+        bootLoader.commandLine = [
+            "console=hvc0",
+            "quiet",
+            "fend.auth=1",
+            "fend.epoch=\(Int(Date().timeIntervalSince1970))",
+            "fend.cwd=\(Data(key.canonicalPath.utf8).base64EncodedString())",
+        ].joined(separator: " ")
+
+        let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
+        serialPort.attachment = VZFileHandleSerialPortAttachment(
+            fileHandleForReading: consoleInput.fileHandleForReading,
+            fileHandleForWriting: consoleOutput.fileHandleForWriting
+        )
+
+        let npmCache = Self.npmCacheDirectory(for: key, disks: disks, paths: paths)
+        try FileManager.default.createDirectory(at: npmCache, withIntermediateDirectories: true)
+
+        let configuration = VZVirtualMachineConfiguration()
+        configuration.bootLoader = bootLoader
+        configuration.cpuCount = max(config.vm.cpus, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
+        configuration.memorySize = max(
+            try memoryBytes(), VZVirtualMachineConfiguration.minimumAllowedMemorySize
+        )
+        configuration.serialPorts = [serialPort]
+        // The guest names disks in this order: /dev/vda, then /dev/vdb.
+        configuration.storageDevices = [
+            try blockDevice(disks.rootfs, readOnly: false),
+            try blockDevice(disks.authDisk, readOnly: true),
+        ]
+        // Host credentials are never shared as files; `fend claude` passes its
+        // token through the command's environment.
+        configuration.directorySharingDevices = [
+            sharedDirectory(projectDir, tag: "workspace", readOnly: false),
+            sharedDirectory(npmCache, tag: "cache", readOnly: false),
+            sharedDirectory(paths.toolsDir, tag: "tools", readOnly: true),
+        ]
+        configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+        configuration.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        configuration.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+        // With networking off the VM has no NIC at all, so not even guest root
+        // can reach the network.
+        if key.networkMode == .on {
+            let network = VZVirtioNetworkDeviceConfiguration()
+            network.attachment = VZNATNetworkDeviceAttachment()
+            configuration.networkDevices = [network]
+        }
+
+        try configuration.validate()
+        return configuration
+    }
+
+    /// Where the guest's npm cache lives on the host. The VMs of a project share
+    /// one, except isolated VMs: theirs starts empty and is deleted with the boot
+    /// directory, so they can neither pick up a poisoned cache nor leave secrets
+    /// in the shared one.
+    static func npmCacheDirectory(for key: VMKey, disks: BootDirectory, paths: FendPaths) -> URL {
+        if key.isolated { return disks.npmCache }
+        let project = URL(fileURLWithPath: key.canonicalPath, isDirectory: true)
+        return paths.npmCacheDir(hash: FendPaths.projectHash(for: project))
+    }
+
+    /// Checked again here because the size comes from the project's config, and
+    /// an overflow would crash the daemon together with every other VM.
+    private func memoryBytes() throws -> UInt64 {
+        let megabytes = config.vm.memoryMB
+        let (bytes, overflow) = megabytes.multipliedReportingOverflow(by: 1024 * 1024)
+        guard !overflow, VMConfig.memoryRangeMB.contains(megabytes) else {
+            throw FendError.invalidConfig("vm.memory of \(megabytes)MB is out of range")
+        }
+        return bytes
+    }
+
+    private func blockDevice(_ url: URL, readOnly: Bool) throws -> VZVirtioBlockDeviceConfiguration {
+        VZVirtioBlockDeviceConfiguration(
+            attachment: try VZDiskImageStorageDeviceAttachment(url: url, readOnly: readOnly)
+        )
+    }
+
+    private func sharedDirectory(_ url: URL, tag: String, readOnly: Bool) -> VZVirtioFileSystemDeviceConfiguration {
+        let device = VZVirtioFileSystemDeviceConfiguration(tag: tag)
+        device.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: url, readOnly: readOnly))
+        return device
+    }
+
+    /// Append console output to a per-project log, so fendd diagnostics are
+    /// available without mixing them into command output.
+    private func startConsoleLog() throws {
+        try FileManager.default.createDirectory(
+            at: consoleLogURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let fd = open(consoleLogURL.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw FendError.connectionError(
+                "could not open \(consoleLogURL.path): \(String(cString: strerror(errno)))"
+            )
+        }
+
+        // Owned by the handler, so clearing the handler closes the log.
+        let log = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        consoleOutput.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            try? log.write(contentsOf: data)
+        }
+    }
+
+    // MARK: - Shutdown
+
+    private func shutDown(finalState: State) {
+        if let machine = detachMachine(finalState: finalState) {
+            let stopped = DispatchSemaphore(value: 0)
+            vmQueue.async {
+                machine.stop { _ in stopped.signal() }
+            }
+            if stopped.wait(timeout: .now() + .seconds(5)) == .timedOut {
+                fputs("fend: VM for \(projectDir.lastPathComponent) did not stop within 5s\n", stderr)
+            }
+        }
+        removeBootResources()
+    }
+
+    /// The machine stopped by itself. Called on `vmQueue`.
+    private func machineDidStop(finalState: State) {
+        _ = detachMachine(finalState: finalState)
+        removeBootResources()
+    }
+
+    /// Mark the VM unusable, stop its forwarders and hand over the machine.
+    private func detachMachine(finalState: State) -> VZVirtualMachine? {
+        let (machine, forwarders) = lock.withLock { () -> (VZVirtualMachine?, [PortForwarder]) in
+            defer {
+                self.machine = nil
+                self.forwarders = []
+            }
+            // Keep the state of an earlier stop or failure.
+            switch _state {
+            case .booting, .running, .paused: _state = finalState
+            case .stopped, .error: break
+            }
+            return (self.machine, self.forwarders)
+        }
+        for forwarder in forwarders {
+            forwarder.stop()
+        }
+        return machine
+    }
+
+    private func removeBootResources() {
+        consoleOutput.fileHandleForReading.readabilityHandler = nil
+        let directory = lock.withLock { () -> BootDirectory? in
+            defer { bootDirectory = nil }
+            return bootDirectory
+        }
+        directory?.remove()
+    }
+
+    @discardableResult
+    private func transition(from old: State, to new: State) -> Bool {
+        lock.withLock {
+            guard _state == old else { return false }
+            _state = new
+            return true
+        }
+    }
+
+    // MARK: - Vsock
+
+    /// Connect to a guest port and send `preamble`, which must authenticate us.
+    private func connect(toPort port: UInt32, sending preamble: Data) async throws -> VZVirtioSocketConnection {
+        guard let machine = lock.withLock({ _state == .running ? self.machine : nil }) else {
+            throw FendError.vmNotRunning
+        }
+
+        let connection: VZVirtioSocketConnection = try await withCheckedThrowingContinuation { continuation in
+            vmQueue.async {
+                guard let device = machine.socketDevices.first as? VZVirtioSocketDevice else {
+                    continuation.resume(throwing: FendError.vmNotRunning)
+                    return
+                }
+                device.connect(toPort: port) { result in
+                    continuation.resume(with: result)
+                }
+            }
+        }
+
+        do {
+            ignoreSIGPIPE(on: connection.fileDescriptor)
+            try writeAllData(fd: connection.fileDescriptor, data: preamble)
+        } catch {
+            connection.close()
+            throw error
+        }
+        return connection
+    }
+}
+
+/// Make writes to a closed peer fail with EPIPE instead of killing the process.
+func ignoreSIGPIPE(on socket: Int32) {
+    var enabled: Int32 = 1
+    setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
 }

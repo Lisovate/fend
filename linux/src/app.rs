@@ -1,21 +1,24 @@
 use std::env;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::auth;
 use crate::bootstrap;
 use crate::cli::{
     build_bootstrap_options, build_launch_config, build_run_launch_config, build_run_smoke_config,
-    build_supervised_launch_config, doctor_usage_for, launch_usage_for, parse_args,
-    plan_defaults_from_env, plan_usage_for, render_doctor_report, render_launch_plan,
-    render_launch_summary, resolve_doctor_runtime_dir, resolve_plan_runtime_dir,
-    resolve_stop_run_dir, run_usage_for, setup_usage_for, smoke_usage_for, status_usage_for,
-    stop_usage_for, usage_for, CliCommand, HelpTopic, SetupOptions, StopOptions,
+    build_smoke_config, build_supervised_launch_config, doctor_usage_for, launch_usage_for,
+    parse_args, plan_defaults_from_env, plan_usage_for, render_doctor_report, render_launch_plan,
+    render_launch_summary, resolve_command_network, resolve_run_dir, resolve_runtime_dir,
+    resolve_workspace, run_usage_for, setup_usage_for, smoke_usage_for, status_usage_for,
+    stop_usage_for, usage_for, CliCommand, HelpTopic, PlanDefaults, PlanOptions, RunOptions,
+    SetupOptions, SmokeOptions, StopOptions,
 };
 use crate::client;
 use crate::doctor;
 use crate::ipc::{self, VmConfig};
-use crate::qemu::{self, LaunchConfig, NetworkMode};
+use crate::project_config::{CommandNetworkMode, ProjectConfig};
+use crate::qemu::{self, LaunchConfig};
 use crate::runtime;
 use crate::session;
 use crate::smoke;
@@ -66,7 +69,7 @@ where
         }
         CliCommand::Doctor(options) => {
             let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
-            let runtime_dir = resolve_doctor_runtime_dir(&options, &defaults);
+            let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref(), &defaults);
             let report = doctor::evaluate(&doctor::current_probe(runtime_dir));
             print!("{}", render_doctor_report(&report));
             if report.issues.is_empty() {
@@ -95,32 +98,19 @@ where
         }
         CliCommand::Plan(options) => {
             let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
-            let mut config = build_launch_config(&options, &defaults);
-            let probe = doctor::current_launch_probe(resolve_plan_runtime_dir(&options, &defaults));
-            if apply_network_fallback(
-                &mut config,
-                options.network.is_some() || defaults.network.is_some(),
-                &probe,
-            ) {
-                eprintln!("fend: passt not found, falling back to qemu user networking");
-            }
+            let command_network = project_command_network(&options, &defaults)?;
+            let config = build_launch_config(&options, &defaults, command_network);
             let plan = qemu::build_launch_plan(&config).map_err(|error| error.to_string())?;
             print!("{}", render_launch_plan(&plan));
             Ok(ExitCode::SUCCESS)
         }
         CliCommand::Launch(options) => {
             let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
-            ensure_bootstrap_for_launch(&options, &defaults)?;
-            let runtime_dir = resolve_plan_runtime_dir(&options, &defaults);
+            let command_network = project_command_network(&options, &defaults)?;
+            let config = build_supervised_launch_config(&options, &defaults, command_network);
+            let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref(), &defaults);
+            ensure_runtime(&runtime_dir, &config.tools_dir, &defaults)?;
             let probe = doctor::current_launch_probe(&runtime_dir);
-            let mut config = build_supervised_launch_config(&options, &defaults);
-            if apply_network_fallback(
-                &mut config,
-                options.network.is_some() || defaults.network.is_some(),
-                &probe,
-            ) {
-                eprintln!("fend: passt not found, falling back to qemu user networking");
-            }
             let report = doctor::evaluate_launch(&probe, config.network);
             if !report.issues.is_empty() {
                 eprint!("{}", render_doctor_report(&report));
@@ -140,75 +130,103 @@ where
                 Ok(ExitCode::FAILURE)
             }
         }
-        CliCommand::Run(options) => run_disposable_command(&options),
+        CliCommand::Run(options) => run_command(&options),
         CliCommand::Stop(options) => run_stop_command(options),
         CliCommand::Status => run_status_command(),
-        CliCommand::Smoke(options) => {
-            let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
-            let config = crate::cli::build_smoke_config(&options, &defaults);
-            let result = smoke::run_smoke(&config).map_err(|error| error.to_string())?;
-            std::io::stdout()
-                .write_all(&result.stdout)
-                .map_err(|error| error.to_string())?;
-            std::io::stderr()
-                .write_all(&result.stderr)
-                .map_err(|error| error.to_string())?;
-            if result.exit_code == 0 {
-                eprintln!("ok    vsock smoke passed");
-                Ok(ExitCode::SUCCESS)
-            } else {
-                eprintln!("fail  vsock smoke exited {}", result.exit_code);
-                Ok(ExitCode::FAILURE)
-            }
-        }
+        CliCommand::Smoke(options) => run_smoke_command(&options),
     }
 }
 
-fn run_disposable_command(options: &crate::cli::RunOptions) -> Result<ExitCode, String> {
+fn run_smoke_command(options: &SmokeOptions) -> Result<ExitCode, String> {
     let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
-    let mut config = build_run_launch_config(options, &defaults);
-    let bootstrap = build_bootstrap_options(
-        &SetupOptions {
-            runtime_dir: Some(
-                config
-                    .artifacts
-                    .kernel
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf(),
-            ),
-            work_dir: None,
-            rebuild_rootfs: false,
-            force_downloads: false,
-            skip_claude: false,
-        },
-        &defaults,
-    );
-    let _ = bootstrap::ensure_linux_runtime(&bootstrap)?;
-    let prepared =
-        runtime::prepare_guest_command(&options.command, &config.workspace, &config.tools_dir)?;
-    let runtime_dir = config
-        .artifacts
-        .kernel
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let probe = doctor::current_launch_probe(&runtime_dir);
-    if apply_network_fallback(
-        &mut config,
-        options.vm_network.is_some() || defaults.network.is_some(),
-        &probe,
-    ) {
-        eprintln!("fend: passt not found, falling back to qemu user networking");
+    let config = build_smoke_config(options, &defaults);
+    let auth_image = auth::image_path(&resolve_run_dir(options.run_dir.as_deref(), &defaults));
+    let auth_token = auth::read_image(&auth_image).map_err(|error| {
+        format!(
+            "cannot read the VM's auth token from {}: {error}; pass its --run-dir",
+            auth_image.display()
+        )
+    })?;
+    let result = smoke::run_smoke(&config, &auth_token).map_err(|error| error.to_string())?;
+    std::io::stdout()
+        .write_all(&result.stdout)
+        .map_err(|error| error.to_string())?;
+    std::io::stderr()
+        .write_all(&result.stderr)
+        .map_err(|error| error.to_string())?;
+    if result.exit_code == 0 {
+        eprintln!("ok    vsock smoke passed");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!("fail  vsock smoke exited {}", result.exit_code);
+        Ok(ExitCode::FAILURE)
     }
+}
+
+/// Network policy the project asks for in `.fend.toml`.
+fn project_command_network(
+    options: &PlanOptions,
+    defaults: &PlanDefaults,
+) -> Result<CommandNetworkMode, String> {
+    let workspace = resolve_workspace(options.workspace.as_deref(), defaults);
+    let project = ProjectConfig::load(&workspace).map_err(|error| error.to_string())?;
+    Ok(resolve_command_network(None, &project))
+}
+
+/// A guest command that is ready to run on whichever VM ends up hosting it.
+struct GuestRun<'a> {
+    options: &'a RunOptions,
+    config: LaunchConfig,
+    prepared: runtime::PreparedGuestCommand,
+    command_network: CommandNetworkMode,
+    forward_ports: bool,
+}
+
+impl GuestRun<'_> {
+    fn attach(&self, cid: u32, auth_token: &str) -> Result<ExitCode, String> {
+        let config = build_run_smoke_config(
+            self.options,
+            &self.config,
+            cid,
+            &self.prepared,
+            self.command_network,
+        );
+        let result = session::run_attached(&config, auth_token, self.forward_ports)
+            .map_err(|error| error.to_string())?;
+        Ok(exit_code_from_i32(result.exit_code))
+    }
+}
+
+fn run_command(options: &RunOptions) -> Result<ExitCode, String> {
+    let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
+    let workspace = resolve_workspace(options.workspace.as_deref(), &defaults);
+    let project = ProjectConfig::load(&workspace).map_err(|error| error.to_string())?;
+    let command_network = resolve_command_network(options.network, &project);
+    let config = build_run_launch_config(options, &defaults, command_network);
+    let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref(), &defaults);
+    ensure_runtime(&runtime_dir, &config.tools_dir, &defaults)?;
+    let prepared = runtime::prepare_guest_command(
+        &options.command,
+        &config.workspace,
+        &config.tools_dir,
+        &project,
+    )?;
+    let probe = doctor::current_launch_probe(&runtime_dir);
     let report = doctor::evaluate_launch(&probe, config.network);
     if !report.issues.is_empty() {
         eprint!("{}", render_doctor_report(&report));
         return Ok(ExitCode::FAILURE);
     }
 
+    let run = GuestRun {
+        options,
+        config,
+        prepared,
+        command_network,
+        forward_ports: options.forward_ports || defaults.forward_ports,
+    };
     if !daemon_disabled() {
-        match try_run_via_daemon(options, &config, &prepared, &runtime_dir) {
+        match try_run_via_daemon(&run, runtime_dir) {
             Ok(exit_code) => return Ok(exit_code),
             Err(DaemonAttemptError::Recoverable(message)) => {
                 eprintln!("fend: daemon unavailable ({message}); using disposable VM");
@@ -217,7 +235,7 @@ fn run_disposable_command(options: &crate::cli::RunOptions) -> Result<ExitCode, 
         }
     }
 
-    run_disposable_direct(options, &config, prepared)
+    run_disposable_direct(&run)
 }
 
 enum DaemonAttemptError {
@@ -226,15 +244,13 @@ enum DaemonAttemptError {
 }
 
 fn try_run_via_daemon(
-    options: &crate::cli::RunOptions,
-    config: &LaunchConfig,
-    prepared: &runtime::PreparedGuestCommand,
-    runtime_dir: &Path,
+    run: &GuestRun<'_>,
+    runtime_dir: PathBuf,
 ) -> Result<ExitCode, DaemonAttemptError> {
-    let socket = ipc::default_socket_path();
+    let config = &run.config;
     let vm_config = VmConfig {
         project: config.workspace.clone(),
-        runtime_dir: runtime_dir.to_path_buf(),
+        runtime_dir,
         cache_dir: config.cache_dir.clone(),
         tools_dir: config.tools_dir.clone(),
         guest_workspace: config.guest_workspace.clone(),
@@ -243,46 +259,29 @@ fn try_run_via_daemon(
         network: config.network,
         epoch: config.epoch,
     };
-    let session = match client::ensure_vm(&socket, vm_config) {
+    // Dropping the session closes the daemon socket, which ends this command's
+    // claim on the VM, so it has to outlive the command.
+    let session = match client::ensure_vm(&ipc::default_socket_path(), vm_config) {
         Ok(session) => session,
         Err(client::ClientError::Daemon(message)) => {
             return Err(DaemonAttemptError::Fatal(message));
         }
         Err(error) => return Err(DaemonAttemptError::Recoverable(error.to_string())),
     };
-
-    let mut smoke_config = build_run_smoke_config(options, config);
-    smoke_config.cid = session.cid;
-    smoke_config.command = prepared.command.clone();
-    smoke_config.env.extend(prepared.env.clone());
-
-    let result = session::run_attached(&smoke_config)
-        .map_err(|error| DaemonAttemptError::Fatal(error.to_string()))?;
-    // _session drops here, closing the daemon socket and decrementing the
-    // active-session count for the project.
-    drop(session);
-    Ok(exit_code_from_i32(result.exit_code))
+    run.attach(session.cid, &session.auth_token)
+        .map_err(DaemonAttemptError::Fatal)
 }
 
-fn run_disposable_direct(
-    options: &crate::cli::RunOptions,
-    config: &LaunchConfig,
-    prepared: runtime::PreparedGuestCommand,
-) -> Result<ExitCode, String> {
-    let plan = qemu::build_launch_plan(config).map_err(|error| error.to_string())?;
+fn run_disposable_direct(run: &GuestRun<'_>) -> Result<ExitCode, String> {
+    let plan = qemu::build_launch_plan(&run.config).map_err(|error| error.to_string())?;
     let mut supervisor = Supervisor::new(SupervisorOptions {
-        qemu_io: ProcessIo::Log(config.run_dir.join("logs/qemu.log")),
+        qemu_io: ProcessIo::Log(plan.log_dir.join("qemu.log")),
         ..SupervisorOptions::default()
     });
-    let _vm = supervisor
+    let vm = supervisor
         .launch_plan(&plan)
         .map_err(|error| error.to_string())?;
-
-    let mut smoke_config = build_run_smoke_config(options, config);
-    smoke_config.command = prepared.command;
-    smoke_config.env.extend(prepared.env);
-    let result = session::run_attached(&smoke_config).map_err(|error| error.to_string())?;
-    Ok(exit_code_from_i32(result.exit_code))
+    run.attach(run.config.guest_cid, vm.auth_token())
 }
 
 fn daemon_disabled() -> bool {
@@ -321,7 +320,7 @@ fn run_stop_command(options: StopOptions) -> Result<ExitCode, String> {
 
 fn run_stop_legacy(options: StopOptions) -> Result<ExitCode, String> {
     let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
-    let run_dir = resolve_stop_run_dir(&options, &defaults);
+    let run_dir = resolve_run_dir(options.run_dir.as_deref(), &defaults);
     let timeout = std::time::Duration::from_secs(options.timeout_secs.unwrap_or(3));
     let report = stop_run_dir(&run_dir, timeout).map_err(|error| error.to_string())?;
     println!("fend linux stop");
@@ -337,11 +336,10 @@ fn run_stop_legacy(options: StopOptions) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_stop_project(options: &StopOptions) -> Result<std::path::PathBuf, String> {
-    if let Some(project) = &options.project {
-        return Ok(project.clone());
-    }
-    env::current_dir().map_err(|error| format!("cannot determine current directory: {error}"))
+/// Absolute, because the daemon does not share this process's directory.
+fn resolve_stop_project(options: &StopOptions) -> Result<PathBuf, String> {
+    let defaults = plan_defaults_from_env().map_err(|error| error.to_string())?;
+    Ok(resolve_workspace(options.project.as_deref(), &defaults))
 }
 
 fn run_status_command() -> Result<ExitCode, String> {
@@ -398,35 +396,19 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
     }
 }
 
-fn ensure_bootstrap_for_launch(
-    options: &crate::cli::PlanOptions,
-    defaults: &crate::cli::PlanDefaults,
+/// Build the VM runtime on first use.
+fn ensure_runtime(
+    runtime_dir: &Path,
+    tools_dir: &Path,
+    defaults: &PlanDefaults,
 ) -> Result<(), String> {
-    let runtime_dir = resolve_plan_runtime_dir(options, defaults);
-    if !bootstrap::runtime_missing(&runtime_dir) {
-        return Ok(());
-    }
-    let setup = SetupOptions {
-        runtime_dir: Some(runtime_dir),
-        work_dir: None,
-        rebuild_rootfs: false,
-        force_downloads: false,
-        skip_claude: false,
-    };
-    let bootstrap = build_bootstrap_options(&setup, defaults);
-    let _ = bootstrap::ensure_linux_runtime(&bootstrap)?;
-    Ok(())
-}
-
-fn apply_network_fallback(
-    config: &mut LaunchConfig,
-    network_explicit: bool,
-    probe: &doctor::HostProbe,
-) -> bool {
-    if !network_explicit && config.network == NetworkMode::Passt && !probe.passt_available {
-        config.network = NetworkMode::User;
-        true
-    } else {
-        false
-    }
+    let mut options = build_bootstrap_options(
+        &SetupOptions {
+            runtime_dir: Some(runtime_dir.to_path_buf()),
+            ..SetupOptions::default()
+        },
+        defaults,
+    );
+    options.tools_dir = tools_dir.to_path_buf();
+    bootstrap::ensure_linux_runtime(&options).map(|_| ())
 }

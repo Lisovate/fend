@@ -7,11 +7,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::bootstrap::{default_work_dir, BootstrapOptions};
 use crate::doctor::DoctorReport;
+use crate::ipc;
+use crate::project_config::{CommandNetworkMode, ProjectConfig};
 use crate::qemu::{LaunchConfig, LaunchPlan, NetworkMode, RuntimeArtifacts};
-use crate::smoke::{
-    SmokeConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SMOKE_TIMEOUT, DEFAULT_VSOCK_PORT,
-};
+use crate::runtime::PreparedGuestCommand;
+use crate::smoke::{SmokeConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SMOKE_TIMEOUT};
 use crate::tools::resolve_virtiofsd;
+use crate::wire;
+
+/// Guest agent setting that isolates a command from the network.
+const NETWORK_MODE_ENV: &str = "FEND_NETWORK_MODE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -62,12 +67,6 @@ pub struct StopOptions {
     pub all: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandNetworkMode {
-    On,
-    Off,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunOptions {
     pub runtime_dir: Option<PathBuf>,
@@ -83,11 +82,13 @@ pub struct RunOptions {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub network: Option<CommandNetworkMode>,
+    pub forward_ports: bool,
     pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmokeOptions {
+    pub run_dir: Option<PathBuf>,
     pub cid: Option<u32>,
     pub port: Option<u32>,
     pub timeout_secs: Option<u64>,
@@ -99,6 +100,7 @@ pub struct SmokeOptions {
 impl Default for SmokeOptions {
     fn default() -> Self {
         Self {
+            run_dir: None,
             cid: None,
             port: None,
             timeout_secs: None,
@@ -155,6 +157,7 @@ pub struct PlanDefaults {
     pub cpus: Option<u16>,
     pub memory_mib: Option<u32>,
     pub network: Option<NetworkMode>,
+    pub forward_ports: bool,
     pub epoch: i64,
 }
 
@@ -166,6 +169,10 @@ pub enum CliError {
     MissingCommand,
     UnexpectedArgument(String),
     InvalidEnv(String),
+    ReservedEnv(&'static str),
+    InvalidFlag { name: &'static str, value: String },
+    MissingHome,
+    UnknownCwd,
     InvalidNetwork(String),
     InvalidCommandNetwork(String),
     InvalidNumber { option: &'static str, value: String },
@@ -181,6 +188,14 @@ impl fmt::Display for CliError {
             Self::MissingCommand => write!(f, "no command specified"),
             Self::UnexpectedArgument(argument) => write!(f, "unexpected argument: {argument}"),
             Self::InvalidEnv(value) => write!(f, "invalid env value {value:?}; use KEY=VALUE"),
+            Self::ReservedEnv(name) => {
+                write!(f, "{name} is set by fend; use --network on or off instead")
+            }
+            Self::InvalidFlag { name, value } => {
+                write!(f, "invalid value for {name}: {value:?}; use 1 or 0")
+            }
+            Self::MissingHome => write!(f, "neither FEND_HOME nor HOME is set"),
+            Self::UnknownCwd => write!(f, "cannot determine the current directory"),
             Self::InvalidNetwork(value) => {
                 write!(f, "invalid network mode {value:?}; use passt, user, or off")
             }
@@ -197,18 +212,10 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
-pub fn usage() -> String {
-    usage_for("fend-linux")
-}
-
 pub fn usage_for(program: &str) -> String {
     format!(
         "usage: {program} <subcommand> [options]\n       {program} [run options] -- <command> [args...]\n       {program} [run options] <command> [args...]\n\nsubcommands:\n  doctor      Check Linux host prerequisites and runtime artifacts.\n  setup       Prepare Linux runtime artifacts in ~/.fend/runtime.\n  plan        Print the QEMU and virtiofsd launch plan without starting a VM.\n  launch      Start virtiofsd sidecars and QEMU from the Rust Linux host path.\n  run         Launch (or reuse) a project VM, run one command, attach output.\n  status      List warm VMs managed by the host daemon.\n  stop        Stop a daemon-managed project VM (or a legacy run-dir stack).\n  smoke       Verify host-to-fendd vsock command execution after a VM boots.\n\ncommon options:\n  -h, --help\n  -V, --version\n\nIf no subcommand is given, {program} treats the remaining arguments as a sandboxed command to run.\n"
     )
-}
-
-pub fn doctor_usage() -> String {
-    doctor_usage_for("fend-linux")
 }
 
 pub fn doctor_usage_for(program: &str) -> String {
@@ -217,48 +224,28 @@ pub fn doctor_usage_for(program: &str) -> String {
     )
 }
 
-pub fn setup_usage() -> String {
-    setup_usage_for("fend-linux")
-}
-
 pub fn setup_usage_for(program: &str) -> String {
     format!(
         "usage: {program} setup [options]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --work-dir path        Temporary work dir for downloads and Docker build context.\n  --rebuild-rootfs       Rebuild rootfs.img even if it already exists.\n  --force-downloads      Re-download kernel/initrd even if they already exist.\n  --skip-claude          Skip the optional Claude guest tool download.\n\nThis is usually automatic on first run; use it when you want to prewarm or debug Linux setup.\n"
     )
 }
 
-pub fn plan_usage() -> String {
-    plan_usage_for("fend-linux")
-}
-
 pub fn plan_usage_for(program: &str) -> String {
     format!(
-        "usage: {program} plan [workspace] [options]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --workspace path       Host project directory. Positional workspace is also accepted.\n  --cache-dir path       Host package-manager cache mount.\n  --tools-dir path       Host tool cache mount.\n  --run-dir path         Directory for QEMU and virtiofsd sockets/logs.\n  --cid n                Guest vsock CID. Default: 42.\n  --cpus n               vCPU count. Default: 2.\n  --memory-mib n         Memory in MiB. Default: 2048.\n  --network mode         passt, user, or off. Default: passt.\n  --epoch n              Epoch value passed to the guest.\n  --guest-workspace path Guest workspace path. Default: /workspace.\n"
+        "usage: {program} plan [workspace] [options]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --workspace path       Host project directory. Positional workspace is also accepted.\n  --cache-dir path       Host package-manager cache mount. Default: a per-project directory.\n  --tools-dir path       Host tool cache mount.\n  --run-dir path         Directory for QEMU and virtiofsd sockets/logs.\n  --cid n                Guest vsock CID. Default: 42.\n  --cpus n               vCPU count. Default: 2.\n  --memory-mib n         Memory in MiB. Default: 2048.\n  --network mode         passt, user, or off. Default: passt, or off when\n                         .fend.toml sets [network] mode = \"off\".\n  --epoch n              Epoch value passed to the guest.\n  --guest-workspace path Guest workspace path. Default: /workspace.\n"
     )
-}
-
-pub fn launch_usage() -> String {
-    launch_usage_for("fend-linux")
 }
 
 pub fn launch_usage_for(program: &str) -> String {
     format!(
-        "usage: {program} launch [workspace] [options]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --workspace path       Host project directory. Positional workspace is also accepted.\n  --cache-dir path       Host package-manager cache mount.\n  --tools-dir path       Host tool cache mount.\n  --run-dir path         Directory for QEMU and virtiofsd sockets/logs.\n  --cid n                Guest vsock CID. Default: 42.\n  --cpus n               vCPU count. Default: 2.\n  --memory-mib n         Memory in MiB. Default: 2048.\n  --network mode         passt, user, or off. Default: passt.\n  --epoch n              Epoch value passed to the guest.\n  --guest-workspace path Guest workspace path. Default: /workspace.\n"
+        "usage: {program} launch [workspace] [options]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --workspace path       Host project directory. Positional workspace is also accepted.\n  --cache-dir path       Host package-manager cache mount. Default: a per-project directory.\n  --tools-dir path       Host tool cache mount.\n  --run-dir path         Directory for QEMU and virtiofsd sockets/logs.\n  --cid n                Guest vsock CID. Default: 42.\n  --cpus n               vCPU count. Default: 2.\n  --memory-mib n         Memory in MiB. Default: 2048.\n  --network mode         passt, user, or off. Default: passt, or off when\n                         .fend.toml sets [network] mode = \"off\".\n  --epoch n              Epoch value passed to the guest.\n  --guest-workspace path Guest workspace path. Default: /workspace.\n"
     )
-}
-
-pub fn run_usage() -> String {
-    run_usage_for("fend-linux")
 }
 
 pub fn run_usage_for(program: &str) -> String {
     format!(
-        "usage: {program} run [options] -- <command> [args...]\n       {program} [options] <command> [args...]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --workspace path       Host project directory to mount. Default: current directory.\n  --cache-dir path       Host package-manager cache mount.\n  --tools-dir path       Host tool cache mount.\n  --run-dir path         Directory for QEMU and virtiofsd sockets/logs.\n  --cid n                Guest vsock CID. Default: autogenerated per run.\n  --cpus n               vCPU count. Default: 2.\n  --memory-mib n         Memory in MiB. Default: 2048.\n  --vm-network mode      passt, user, or off. Default: passt.\n  --network mode         Command network policy: on or off. Default: on.\n  --timeout sec          Wait for fendd session startup. Default: 30.\n  --cwd path             Guest working directory. Default: /workspace.\n  --env KEY=VALUE        Extra environment variable for the guest command.\n\nThis path is disposable: it boots a VM, runs one command with live output, forwards guest ports to localhost, and tears the VM down when the command exits.\n"
+        "usage: {program} run [options] -- <command> [args...]\n       {program} [options] <command> [args...]\n\noptions:\n  --runtime-dir path     Runtime dir containing vmlinuz, initrd, rootfs.img.\n  --workspace path       Host project directory to mount. Default: current directory.\n  --cache-dir path       Host package-manager cache mount. Default: a per-project directory.\n  --tools-dir path       Host tool cache mount.\n  --run-dir path         Directory for QEMU and virtiofsd sockets/logs.\n  --cid n                Guest vsock CID. Default: autogenerated per run.\n  --cpus n               vCPU count. Default: 2.\n  --memory-mib n         Memory in MiB. Default: 2048.\n  --vm-network mode      passt, user, or off. Default: passt, or off when the\n                         command network policy is off.\n  --network mode         Command network policy: on or off.\n                         Default: [network] mode in .fend.toml, then on.\n  --forward-ports        Forward ports opened by the guest command to localhost.\n                         Default: off, or $FEND_FORWARD_PORTS.\n  --timeout sec          Wait for fendd session startup. Default: 30.\n  --cwd path             Guest working directory. Default: /workspace.\n  --env KEY=VALUE        Extra environment variable for the guest command.\n\nRuns one command with live output in the project's warm VM, booting it first if needed.\nWithout the host daemon ($FEND_NO_DAEMON=1), a disposable VM is used instead;\n--run-dir and --cid only apply to that VM.\n"
     )
-}
-
-pub fn stop_usage() -> String {
-    stop_usage_for("fend-linux")
 }
 
 pub fn stop_usage_for(program: &str) -> String {
@@ -267,23 +254,15 @@ pub fn stop_usage_for(program: &str) -> String {
     )
 }
 
-pub fn status_usage() -> String {
-    status_usage_for("fend-linux")
-}
-
 pub fn status_usage_for(program: &str) -> String {
     format!(
         "usage: {program} status\n\nList warm VMs currently managed by the host daemon, with their project, vsock CID,\nstate, active-session count, and idle time. If no daemon is running, prints an empty list.\n"
     )
 }
 
-pub fn smoke_usage() -> String {
-    smoke_usage_for("fend-linux")
-}
-
 pub fn smoke_usage_for(program: &str) -> String {
     format!(
-        "usage: {program} smoke [options] [-- command [args...]]\n\noptions:\n  --cid n          Guest vsock CID. Default: $FEND_QEMU_CID or 42.\n  --port n         fendd command vsock port. Default: 1024.\n  --timeout sec    Wait for fendd to become reachable. Default: 30.\n  --cwd path       Guest working directory. Default: /workspace.\n  --env KEY=VALUE  Extra environment variable for the smoke command.\n\nIf command is omitted, {program} runs: /bin/echo fend-linux-ok\n"
+        "usage: {program} smoke [options] [-- command [args...]]\n\noptions:\n  --run-dir path   Run dir of the VM, which holds its auth token.\n                   Default: $FEND_RUN_DIR or /tmp/fend-linux.\n  --cid n         Guest vsock CID. Default: $FEND_QEMU_CID or 42.\n  --port n         fendd command vsock port. Default: 1024.\n  --timeout sec    Wait for fendd to become reachable. Default: 30.\n  --cwd path       Guest working directory. Default: /workspace.\n  --env KEY=VALUE  Extra environment variable for the smoke command.\n\nIf command is omitted, {program} runs: /bin/echo fend-linux-ok\n"
     )
 }
 
@@ -318,11 +297,11 @@ where
 pub fn plan_defaults_from_env() -> Result<PlanDefaults, CliError> {
     let fend_home = env_path("FEND_HOME")
         .or_else(|| env_path("HOME").map(|home| home.join(".fend")))
-        .unwrap_or_else(|| PathBuf::from(".fend"));
+        .ok_or(CliError::MissingHome)?;
 
     Ok(PlanDefaults {
         fend_home,
-        cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        cwd: env::current_dir().map_err(|_| CliError::UnknownCwd)?,
         temp_dir: env::temp_dir(),
         runtime_dir: env_path("FEND_RUNTIME_DIR"),
         cache_dir: env_path("FEND_CACHE_DIR"),
@@ -332,47 +311,81 @@ pub fn plan_defaults_from_env() -> Result<PlanDefaults, CliError> {
         cpus: env_number("FEND_QEMU_CPUS", "--cpus")?,
         memory_mib: env_number("FEND_QEMU_MEMORY_MB", "--memory-mib")?,
         network: env_network("FEND_QEMU_NETWORK")?,
+        forward_ports: env_flag("FEND_FORWARD_PORTS")?,
         epoch: current_epoch(),
     })
 }
 
-fn default_runtime_dir(defaults: &PlanDefaults) -> PathBuf {
-    defaults.fend_home.join("runtime/linux-x86_64")
+// The daemon runs in a different directory than the CLI, so the paths below
+// are always made absolute here.
+
+pub fn resolve_runtime_dir(option: Option<&Path>, defaults: &PlanDefaults) -> PathBuf {
+    let dir = option
+        .or(defaults.runtime_dir.as_deref())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| defaults.fend_home.join("runtime/linux-x86_64"));
+    defaults.cwd.join(dir)
 }
 
-pub fn resolve_doctor_runtime_dir(options: &DoctorOptions, defaults: &PlanDefaults) -> PathBuf {
-    options
-        .runtime_dir
-        .clone()
-        .or_else(|| defaults.runtime_dir.clone())
-        .unwrap_or_else(|| default_runtime_dir(defaults))
+pub fn resolve_tools_dir(option: Option<&Path>, defaults: &PlanDefaults) -> PathBuf {
+    let dir = option
+        .or(defaults.tools_dir.as_deref())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| defaults.fend_home.join("tools"));
+    defaults.cwd.join(dir)
 }
 
-pub fn resolve_setup_runtime_dir(options: &SetupOptions, defaults: &PlanDefaults) -> PathBuf {
-    options
-        .runtime_dir
+pub fn resolve_run_dir(option: Option<&Path>, defaults: &PlanDefaults) -> PathBuf {
+    let dir = option
+        .or(defaults.run_dir.as_deref())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| defaults.temp_dir.join("fend-linux"));
+    defaults.cwd.join(dir)
+}
+
+pub fn resolve_workspace(option: Option<&Path>, defaults: &PlanDefaults) -> PathBuf {
+    match option {
+        Some(workspace) => defaults.cwd.join(workspace),
+        None => defaults.cwd.clone(),
+    }
+}
+
+/// Command network policy: `--network`, then `.fend.toml`, then on.
+pub fn resolve_command_network(
+    option: Option<CommandNetworkMode>,
+    project: &ProjectConfig,
+) -> CommandNetworkMode {
+    option.or(project.network).unwrap_or(CommandNetworkMode::On)
+}
+
+/// Package-manager cache for `workspace`. The guest can write to it, so
+/// projects must not share one: that would let one sandbox poison the packages
+/// another installs. Only an explicit `--cache-dir` overrides this.
+fn project_cache_dir(workspace: &Path, defaults: &PlanDefaults) -> PathBuf {
+    let workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    defaults
+        .cache_dir
         .clone()
-        .or_else(|| defaults.runtime_dir.clone())
-        .unwrap_or_else(|| default_runtime_dir(defaults))
+        .unwrap_or_else(|| defaults.fend_home.join("cache/npm"))
+        .join(ipc::project_key(&workspace))
 }
 
 pub fn build_bootstrap_options(
     options: &SetupOptions,
     defaults: &PlanDefaults,
 ) -> BootstrapOptions {
-    let runtime_dir = resolve_setup_runtime_dir(options, defaults);
-    let tools_dir = defaults
-        .tools_dir
+    let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref(), defaults);
+    let work_dir = options
+        .work_dir
         .clone()
-        .unwrap_or_else(|| defaults.fend_home.join("tools"));
+        .unwrap_or_else(|| default_work_dir(&defaults.fend_home));
 
     BootstrapOptions {
         runtime_dir,
-        work_dir: options
-            .work_dir
-            .clone()
-            .unwrap_or_else(|| default_work_dir(&defaults.fend_home)),
-        tools_dir,
+        work_dir: defaults.cwd.join(work_dir),
+        tools_dir: resolve_tools_dir(None, defaults),
         rebuild_rootfs: options.rebuild_rootfs,
         force_downloads: options.force_downloads,
         skip_claude: options.skip_claude,
@@ -380,43 +393,22 @@ pub fn build_bootstrap_options(
     }
 }
 
-pub fn resolve_plan_runtime_dir(options: &PlanOptions, defaults: &PlanDefaults) -> PathBuf {
-    options
-        .runtime_dir
-        .clone()
-        .or_else(|| defaults.runtime_dir.clone())
-        .unwrap_or_else(|| default_runtime_dir(defaults))
-}
-
-pub fn resolve_stop_run_dir(options: &StopOptions, defaults: &PlanDefaults) -> PathBuf {
-    options
-        .run_dir
-        .clone()
-        .or_else(|| defaults.run_dir.clone())
-        .unwrap_or_else(|| defaults.temp_dir.join("fend-linux"))
-}
-
-pub fn build_launch_config(options: &PlanOptions, defaults: &PlanDefaults) -> LaunchConfig {
-    let runtime_dir = resolve_plan_runtime_dir(options, defaults);
-    let workspace = options
-        .workspace
-        .clone()
-        .unwrap_or_else(|| defaults.cwd.clone());
+/// Plan a VM. With `command_network` off it gets no network device unless one
+/// was requested explicitly.
+pub fn build_launch_config(
+    options: &PlanOptions,
+    defaults: &PlanDefaults,
+    command_network: CommandNetworkMode,
+) -> LaunchConfig {
+    let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref(), defaults);
+    let workspace = resolve_workspace(options.workspace.as_deref(), defaults);
     let cache_dir = options
         .cache_dir
         .clone()
-        .or_else(|| defaults.cache_dir.clone())
-        .unwrap_or_else(|| defaults.fend_home.join("cache/npm"));
-    let tools_dir = options
-        .tools_dir
-        .clone()
-        .or_else(|| defaults.tools_dir.clone())
-        .unwrap_or_else(|| defaults.fend_home.join("tools"));
-    let run_dir = options
-        .run_dir
-        .clone()
-        .or_else(|| defaults.run_dir.clone())
-        .unwrap_or_else(|| defaults.temp_dir.join("fend-linux"));
+        .unwrap_or_else(|| project_cache_dir(&workspace, defaults));
+    let cache_dir = defaults.cwd.join(cache_dir);
+    let tools_dir = resolve_tools_dir(options.tools_dir.as_deref(), defaults);
+    let run_dir = resolve_run_dir(options.run_dir.as_deref(), defaults);
     let mut config = LaunchConfig::new(
         RuntimeArtifacts::from_runtime_dir(runtime_dir),
         workspace,
@@ -434,7 +426,10 @@ pub fn build_launch_config(options: &PlanOptions, defaults: &PlanDefaults) -> La
     config.network = options
         .network
         .or(defaults.network)
-        .unwrap_or(NetworkMode::Passt);
+        .unwrap_or(match command_network {
+            CommandNetworkMode::On => NetworkMode::Passt,
+            CommandNetworkMode::Off => NetworkMode::Off,
+        });
     config.guest_workspace = options.guest_workspace.clone();
     config
 }
@@ -442,8 +437,9 @@ pub fn build_launch_config(options: &PlanOptions, defaults: &PlanDefaults) -> La
 pub fn build_supervised_launch_config(
     options: &PlanOptions,
     defaults: &PlanDefaults,
+    command_network: CommandNetworkMode,
 ) -> LaunchConfig {
-    let mut config = build_launch_config(options, defaults);
+    let mut config = build_launch_config(options, defaults, command_network);
     if options.run_dir.is_none() && defaults.run_dir.is_none() {
         config.run_dir = defaults.temp_dir.join(format!(
             "fend-linux.{}.{}",
@@ -454,7 +450,11 @@ pub fn build_supervised_launch_config(
     config
 }
 
-pub fn build_run_launch_config(options: &RunOptions, defaults: &PlanDefaults) -> LaunchConfig {
+pub fn build_run_launch_config(
+    options: &RunOptions,
+    defaults: &PlanDefaults,
+    command_network: CommandNetworkMode,
+) -> LaunchConfig {
     let plan_options = PlanOptions {
         runtime_dir: options.runtime_dir.clone(),
         workspace: options.workspace.clone(),
@@ -468,7 +468,7 @@ pub fn build_run_launch_config(options: &RunOptions, defaults: &PlanDefaults) ->
         epoch: None,
         guest_workspace: "/workspace".to_string(),
     };
-    let mut config = build_supervised_launch_config(&plan_options, defaults);
+    let mut config = build_supervised_launch_config(&plan_options, defaults, command_network);
     if options.guest_cid.is_none() && defaults.guest_cid.is_none() {
         config.guest_cid = autogenerated_guest_cid(defaults.epoch, std::process::id());
     }
@@ -485,15 +485,25 @@ fn autogenerated_guest_cid(epoch: i64, pid: u32) -> u32 {
     BASE + (seed % SPAN as u64) as u32
 }
 
-pub fn build_run_smoke_config(options: &RunOptions, config: &LaunchConfig) -> SmokeConfig {
+/// Build the guest command for `run` on the VM with vsock CID `cid`.
+pub fn build_run_smoke_config(
+    options: &RunOptions,
+    config: &LaunchConfig,
+    cid: u32,
+    prepared: &PreparedGuestCommand,
+    command_network: CommandNetworkMode,
+) -> SmokeConfig {
     let mut env = options.env.clone();
-    if matches!(options.network, Some(CommandNetworkMode::Off)) {
-        env.insert("FEND_NETWORK_MODE".to_string(), "off".to_string());
-    }
+    env.extend(prepared.env.clone());
+    // Last, so that nothing above can override the policy.
+    env.insert(
+        NETWORK_MODE_ENV.to_string(),
+        command_network.as_str().to_string(),
+    );
 
     SmokeConfig {
-        cid: config.guest_cid,
-        port: DEFAULT_VSOCK_PORT,
+        cid,
+        port: wire::PORT_COMMAND,
         timeout: options
             .timeout_secs
             .map(Duration::from_secs)
@@ -504,7 +514,7 @@ pub fn build_run_smoke_config(options: &RunOptions, config: &LaunchConfig) -> Sm
             .clone()
             .unwrap_or_else(|| config.guest_workspace.clone()),
         env,
-        command: options.command.clone(),
+        command: prepared.command.clone(),
     }
 }
 
@@ -517,7 +527,7 @@ pub fn build_smoke_config(options: &SmokeOptions, defaults: &PlanDefaults) -> Sm
 
     SmokeConfig {
         cid: options.cid.or(defaults.guest_cid).unwrap_or(42),
-        port: options.port.unwrap_or(DEFAULT_VSOCK_PORT),
+        port: options.port.unwrap_or(wire::PORT_COMMAND),
         timeout: options
             .timeout_secs
             .map(Duration::from_secs)
@@ -606,6 +616,13 @@ pub fn render_launch_summary(config: &LaunchConfig) -> String {
     writeln!(&mut output, "  network    {}", config.network).unwrap();
     writeln!(
         &mut output,
+        "  smoke      fend-linux smoke --cid {} --run-dir {}",
+        config.guest_cid,
+        shell_quote_path(&config.run_dir)
+    )
+    .unwrap();
+    writeln!(
+        &mut output,
         "  stop       fend-linux stop --run-dir {}",
         shell_quote_path(&config.run_dir)
     )
@@ -685,19 +702,22 @@ fn parse_run(mut args: VecDeque<String>) -> Result<CliCommand, CliError> {
             }
             "--network" => {
                 let value = value(&mut args, "--network")?;
-                options.network = Some(command_network_mode_from_str(&value)?);
+                options.network = Some(
+                    CommandNetworkMode::parse(&value)
+                        .ok_or(CliError::InvalidCommandNetwork(value))?,
+                );
             }
+            "--forward-ports" => options.forward_ports = true,
             "--timeout" => options.timeout_secs = Some(value_number(&mut args, "--timeout")?),
             "--cwd" => options.cwd = Some(value(&mut args, "--cwd")?),
             "--env" => {
-                let item = value(&mut args, "--env")?;
-                let (key, value) = item
-                    .split_once('=')
-                    .ok_or_else(|| CliError::InvalidEnv(item.clone()))?;
-                if key.is_empty() {
-                    return Err(CliError::InvalidEnv(item));
+                let (key, value) = value_env(&mut args)?;
+                // The policy always wins, so accepting this would silently
+                // drop an attempt to turn the network off.
+                if key == NETWORK_MODE_ENV {
+                    return Err(CliError::ReservedEnv(NETWORK_MODE_ENV));
                 }
-                options.env.insert(key.to_string(), value.to_string());
+                options.env.insert(key, value);
             }
             "--" => {
                 options.command.extend(args);
@@ -751,19 +771,14 @@ fn parse_smoke(mut args: VecDeque<String>) -> Result<CliCommand, CliError> {
     while let Some(arg) = args.pop_front() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Smoke)),
+            "--run-dir" => options.run_dir = Some(value_path(&mut args, "--run-dir")?),
             "--cid" => options.cid = Some(value_number(&mut args, "--cid")?),
             "--port" => options.port = Some(value_number(&mut args, "--port")?),
             "--timeout" => options.timeout_secs = Some(value_number(&mut args, "--timeout")?),
             "--cwd" => options.cwd = value(&mut args, "--cwd")?,
             "--env" => {
-                let item = value(&mut args, "--env")?;
-                let (key, value) = item
-                    .split_once('=')
-                    .ok_or_else(|| CliError::InvalidEnv(item.clone()))?;
-                if key.is_empty() {
-                    return Err(CliError::InvalidEnv(item));
-                }
-                options.env.insert(key.to_string(), value.to_string());
+                let (key, value) = value_env(&mut args)?;
+                options.env.insert(key, value);
             }
             "--" => {
                 options.command.extend(args);
@@ -835,6 +850,30 @@ where
     })
 }
 
+fn value_env(args: &mut VecDeque<String>) -> Result<(String, String), CliError> {
+    let item = value(args, "--env")?;
+    match item.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key.to_string(), value.to_string())),
+        _ => Err(CliError::InvalidEnv(item)),
+    }
+}
+
+fn env_flag(name: &'static str) -> Result<bool, CliError> {
+    let value = env::var_os(name).unwrap_or_default();
+    parse_flag(name, &value.to_string_lossy())
+}
+
+fn parse_flag(name: &'static str, value: &str) -> Result<bool, CliError> {
+    match value {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(CliError::InvalidFlag {
+            name,
+            value: value.to_string(),
+        }),
+    }
+}
+
 fn env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .filter(|value| !value.is_empty())
@@ -871,14 +910,6 @@ fn network_mode_from_str(value: &str) -> Result<NetworkMode, CliError> {
         "user" => Ok(NetworkMode::User),
         "off" => Ok(NetworkMode::Off),
         _ => Err(CliError::InvalidNetwork(value.to_string())),
-    }
-}
-
-fn command_network_mode_from_str(value: &str) -> Result<CommandNetworkMode, CliError> {
-    match value {
-        "on" => Ok(CommandNetworkMode::On),
-        "off" => Ok(CommandNetworkMode::Off),
-        _ => Err(CliError::InvalidCommandNetwork(value.to_string())),
     }
 }
 
@@ -984,6 +1015,7 @@ mod tests {
             "KEY=VALUE",
             "npm",
             "install",
+            "--forward-ports",
         ])
         .unwrap();
 
@@ -995,7 +1027,9 @@ mod tests {
         assert_eq!(options.vm_network, Some(NetworkMode::User));
         assert_eq!(options.timeout_secs, Some(9));
         assert_eq!(options.env.get("KEY").map(String::as_str), Some("VALUE"));
-        assert_eq!(options.command, ["npm", "install"]);
+        // Everything after the command belongs to it, not to fend.
+        assert_eq!(options.command, ["npm", "install", "--forward-ports"]);
+        assert!(!options.forward_ports);
     }
 
     #[test]
@@ -1110,7 +1144,7 @@ mod tests {
             ..PlanOptions::default()
         };
 
-        let config = build_launch_config(&options, &defaults);
+        let config = build_launch_config(&options, &defaults, CommandNetworkMode::On);
 
         assert_eq!(
             config.artifacts,
@@ -1120,6 +1154,7 @@ mod tests {
         assert_eq!(
             config.cache_dir,
             PathBuf::from("/home/user/.fend/cache/npm")
+                .join(ipc::project_key(Path::new("/repo/app")))
         );
         assert_eq!(config.tools_dir, PathBuf::from("/home/user/.fend/tools"));
         assert_eq!(config.run_dir, PathBuf::from("/tmp/fend-linux"));
@@ -1131,28 +1166,42 @@ mod tests {
     }
 
     #[test]
-    fn resolves_plan_runtime_dir_with_option_env_then_default_precedence() {
+    fn default_networking_fails_closed_without_passt() {
+        let mut probe = crate::doctor::current_launch_probe("/nonexistent");
+        probe.passt_available = false;
+        let needs_passt = |network| {
+            let options = PlanOptions {
+                network,
+                ..PlanOptions::default()
+            };
+            let config = build_launch_config(&options, &sample_defaults(), CommandNetworkMode::On);
+            crate::doctor::evaluate_launch(&probe, config.network)
+                .issues
+                .iter()
+                .any(|issue| issue.contains("Install passt"))
+        };
+
+        assert!(needs_passt(None));
+        assert!(!needs_passt(Some(NetworkMode::User)));
+    }
+
+    #[test]
+    fn resolves_runtime_dir_with_option_env_then_default_precedence() {
         let defaults = PlanDefaults {
             runtime_dir: Some(PathBuf::from("/env/runtime")),
             ..sample_defaults()
         };
 
         assert_eq!(
-            resolve_plan_runtime_dir(
-                &PlanOptions {
-                    runtime_dir: Some(PathBuf::from("/option/runtime")),
-                    ..PlanOptions::default()
-                },
-                &defaults
-            ),
+            resolve_runtime_dir(Some(Path::new("/option/runtime")), &defaults),
             PathBuf::from("/option/runtime")
         );
         assert_eq!(
-            resolve_plan_runtime_dir(&PlanOptions::default(), &defaults),
+            resolve_runtime_dir(None, &defaults),
             PathBuf::from("/env/runtime")
         );
         assert_eq!(
-            resolve_plan_runtime_dir(&PlanOptions::default(), &sample_defaults()),
+            resolve_runtime_dir(None, &sample_defaults()),
             PathBuf::from("/home/user/.fend/runtime/linux-x86_64")
         );
     }
@@ -1160,7 +1209,11 @@ mod tests {
     #[test]
     fn supervised_launch_config_uses_unique_run_dir_by_default() {
         let defaults = sample_defaults();
-        let config = build_supervised_launch_config(&PlanOptions::default(), &defaults);
+        let config = build_supervised_launch_config(
+            &PlanOptions::default(),
+            &defaults,
+            CommandNetworkMode::On,
+        );
 
         assert_eq!(
             config.run_dir,
@@ -1177,13 +1230,14 @@ mod tests {
         let config = build_smoke_config(&SmokeOptions::default(), &defaults);
 
         assert_eq!(config.cid, 77);
-        assert_eq!(config.port, DEFAULT_VSOCK_PORT);
+        assert_eq!(config.port, wire::PORT_COMMAND);
         assert_eq!(config.timeout, DEFAULT_SMOKE_TIMEOUT);
         assert_eq!(config.max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES);
         assert_eq!(config.cwd, "/workspace");
         assert_eq!(config.command, ["/bin/echo", "fend-linux-ok"]);
 
         let options = SmokeOptions {
+            run_dir: None,
             cid: Some(99),
             port: Some(2048),
             timeout_secs: Some(3),
@@ -1210,12 +1264,24 @@ mod tests {
             network: Some(CommandNetworkMode::Off),
             timeout_secs: Some(7),
             env: BTreeMap::from([("KEY".to_string(), "VALUE".to_string())]),
-            command: vec!["/bin/echo".to_string(), "ok".to_string()],
+            command: vec!["node".to_string(), "ok".to_string()],
             ..RunOptions::default()
         };
+        // Even a prepared environment must not override the policy.
+        let prepared = PreparedGuestCommand {
+            command: vec!["/opt/tools/node".to_string(), "ok".to_string()],
+            env: BTreeMap::from([
+                ("TOOL".to_string(), "1".to_string()),
+                (NETWORK_MODE_ENV.to_string(), "on".to_string()),
+            ]),
+        };
 
-        let launch = build_run_launch_config(&options, &defaults);
-        let smoke = build_run_smoke_config(&options, &launch);
+        let launch = build_run_launch_config(&options, &defaults, CommandNetworkMode::Off);
+        let smoke =
+            build_run_smoke_config(&options, &launch, 137, &prepared, CommandNetworkMode::Off);
+
+        assert_eq!(smoke.cid, 137);
+        assert_eq!(smoke.env.get("TOOL").map(String::as_str), Some("1"));
 
         assert_eq!(launch.workspace, PathBuf::from("/repo/app"));
         assert_eq!(launch.network, NetworkMode::User);
@@ -1230,7 +1296,104 @@ mod tests {
             smoke.env.get("FEND_NETWORK_MODE").map(String::as_str),
             Some("off")
         );
-        assert_eq!(smoke.command, ["/bin/echo", "ok"]);
+        assert_eq!(smoke.command, ["/opt/tools/node", "ok"]);
+    }
+
+    #[test]
+    fn command_network_policy_prefers_the_option_then_the_project() {
+        let project = ProjectConfig {
+            network: Some(CommandNetworkMode::Off),
+            ..ProjectConfig::default()
+        };
+
+        assert_eq!(
+            resolve_command_network(None, &project),
+            CommandNetworkMode::Off
+        );
+        assert_eq!(
+            resolve_command_network(Some(CommandNetworkMode::On), &project),
+            CommandNetworkMode::On
+        );
+        assert_eq!(
+            resolve_command_network(None, &ProjectConfig::default()),
+            CommandNetworkMode::On
+        );
+    }
+
+    #[test]
+    fn network_off_leaves_the_vm_without_a_network_device() {
+        let config = build_launch_config(
+            &PlanOptions::default(),
+            &sample_defaults(),
+            CommandNetworkMode::Off,
+        );
+
+        assert_eq!(config.network, NetworkMode::Off);
+    }
+
+    #[test]
+    fn projects_do_not_share_a_package_cache() {
+        let cache_dir = |workspace: &str, defaults: &PlanDefaults| {
+            let options = PlanOptions {
+                workspace: Some(PathBuf::from(workspace)),
+                ..PlanOptions::default()
+            };
+            build_launch_config(&options, defaults, CommandNetworkMode::On).cache_dir
+        };
+        let shared_base = PlanDefaults {
+            cache_dir: Some(PathBuf::from("/cache")),
+            ..sample_defaults()
+        };
+
+        for defaults in [sample_defaults(), shared_base] {
+            assert_ne!(
+                cache_dir("/repo/a", &defaults),
+                cache_dir("/repo/b", &defaults)
+            );
+        }
+    }
+
+    #[test]
+    fn relative_paths_are_resolved_against_the_callers_directory() {
+        let options = PlanOptions {
+            runtime_dir: Some(PathBuf::from("runtime")),
+            workspace: Some(PathBuf::from("app")),
+            cache_dir: Some(PathBuf::from("cache")),
+            tools_dir: Some(PathBuf::from("tools")),
+            run_dir: Some(PathBuf::from("run")),
+            ..PlanOptions::default()
+        };
+
+        let config = build_launch_config(&options, &sample_defaults(), CommandNetworkMode::On);
+
+        let cwd = Path::new("/repo/default");
+        assert_eq!(config.artifacts.kernel, cwd.join("runtime/vmlinuz"));
+        assert_eq!(config.workspace, cwd.join("app"));
+        assert_eq!(config.cache_dir, cwd.join("cache"));
+        assert_eq!(config.tools_dir, cwd.join("tools"));
+        assert_eq!(config.run_dir, cwd.join("run"));
+    }
+
+    #[test]
+    fn run_rejects_overriding_the_network_policy_through_env() {
+        assert_eq!(
+            parse_args(["run", "--env", "FEND_NETWORK_MODE=on", "true"]).unwrap_err(),
+            CliError::ReservedEnv(NETWORK_MODE_ENV)
+        );
+    }
+
+    #[test]
+    fn port_forwarding_is_opt_in() {
+        let forward_ports = |args: &[&str]| match parse_args(args.iter().copied()).unwrap() {
+            CliCommand::Run(options) => options.forward_ports,
+            other => panic!("expected run command, got {other:?}"),
+        };
+
+        assert!(!forward_ports(&["run", "npm", "test"]));
+        assert!(forward_ports(&["run", "--forward-ports", "npm", "test"]));
+        assert_eq!(parse_flag("FLAG", "1"), Ok(true));
+        assert_eq!(parse_flag("FLAG", ""), Ok(false));
+        assert!(parse_flag("FLAG", "maybe").is_err());
     }
 
     #[test]
@@ -1253,6 +1416,7 @@ mod tests {
             unshare_available: true,
             subuid_configured: None,
             subgid_configured: None,
+            virtiofsd_unsupported_flags: Vec::new(),
             passt_available: false,
             curl_available: true,
             strings_available: true,
@@ -1291,7 +1455,7 @@ mod tests {
             epoch: Some(7),
             ..PlanOptions::default()
         };
-        let mut config = build_launch_config(&options, &defaults);
+        let mut config = build_launch_config(&options, &defaults, CommandNetworkMode::On);
         config.virtiofsd = crate::tools::ResolvedVirtiofsd::direct("virtiofsd");
         let plan = build_launch_plan(&config).unwrap();
 
@@ -1315,6 +1479,7 @@ mod tests {
                 ..PlanOptions::default()
             },
             &defaults,
+            CommandNetworkMode::On,
         );
 
         let rendered = render_launch_summary(&config);
@@ -1348,6 +1513,7 @@ mod tests {
             cpus: None,
             memory_mib: None,
             network: None,
+            forward_ports: false,
             epoch: 1234,
         }
     }

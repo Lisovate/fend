@@ -22,233 +22,131 @@ public struct FendConfig {
         self.watch = watch
     }
 
-    /// Load config from a .fend.toml file, or return defaults if not found.
-    public static func load(from projectDir: URL) -> FendConfig {
+    /// Load a project's `.fend.toml` (defaults if absent) under the host policy.
+    ///
+    /// The project file belongs to the repository being sandboxed, so it can
+    /// only tighten what `policyFiles` allow. Throws if either is unreadable or
+    /// malformed, rather than falling back to defaults.
+    public static func load(
+        from projectDir: URL,
+        policyFiles: [URL] = HostPolicy.defaultFiles
+    ) throws -> FendConfig {
+        let policy = try HostPolicy.load(from: policyFiles)
         let configPath = projectDir.appendingPathComponent(".fend.toml")
-        guard let content = try? String(contentsOf: configPath, encoding: .utf8) else {
-            return FendConfig()
+        let content = try readConfigFile(configPath) ?? ""
+        let result = try withConfigPath(configPath) {
+            try parseWithDiagnostics(toml: content, policy: policy)
         }
-        let result = parseWithDiagnostics(toml: content)
         emitDiagnostics(result.diagnostics, path: configPath.path)
         return result.config
     }
 
-    /// Parse minimal TOML config. Supports [runtime], [vm], [audit],
-    /// [network], and [watch] sections.
-    internal static func parse(toml content: String) -> FendConfig {
-        parseWithDiagnostics(toml: content).config
+    /// Network mode for one run. The user's explicit choice overrides the
+    /// project's, but not the host policy.
+    public func networkMode(override: NetworkMode?) throws -> NetworkMode {
+        guard let override else { return network.mode }
+        if override == .on, network.ceiling == .off {
+            throw FendError.policyViolation("network access is turned off by the host policy")
+        }
+        return override
     }
 
-    internal static func parseWithDiagnostics(toml content: String) -> ConfigParseResult {
-        var section = ""
-        var nodeVersion: String? = nil
-        var bunVersion: String? = nil
-        var cpus: Int? = nil
-        var memoryMB: UInt64? = nil
-        var networkMode: NetworkMode? = nil
-        var watchMode: WatchMode? = nil
-        var watchPollIntervalMs: Int? = nil
-        var auditLevel: AuditLevel? = nil
-        var auditRebuild: Bool? = nil
-        var auditAutoApproveCI: Bool? = nil
-        var auditBlockSeverities: [String]? = nil
-        var auditPromptSeverities: [String]? = nil
-        var auditFixOnInstall: Bool? = nil
-        var auditIncludePrerelease: Bool? = nil
+    /// Parse minimal TOML config. Supports [runtime], [vm], [audit],
+    /// [network], and [watch] sections.
+    static func parse(toml content: String, policy: HostPolicy = HostPolicy()) throws -> FendConfig {
+        try parseWithDiagnostics(toml: content, policy: policy).config
+    }
+
+    static func parseWithDiagnostics(
+        toml content: String,
+        policy: HostPolicy = HostPolicy()
+    ) throws -> ConfigParseResult {
+        let values = try ConfigValues.parse(
+            toml: content,
+            sections: ["runtime", "vm", "network", "watch", "audit"]
+        )
+        return resolve(values, policy: policy)
+    }
+
+    /// Combine a project's values with the host policy, keeping the stricter
+    /// one where they disagree and reporting each value that was overruled.
+    private static func resolve(_ project: ConfigValues, policy: HostPolicy) -> ConfigParseResult {
+        let defaults = FendConfig()
         var diagnostics: [ConfigDiagnostic] = []
-        let knownSections: Set<String> = ["runtime", "vm", "network", "watch", "audit"]
 
-        for (idx, line) in content.components(separatedBy: .newlines).enumerated() {
-            let lineNumber = idx + 1
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        func reportOverruled(_ key: String, requested: String, enforced: String) {
+            diagnostics.append(ConfigDiagnostic(
+                line: project.lines[key] ?? 0,
+                message: "\(key) '\(requested)' ignored: a project can only tighten the host policy ('\(enforced)')"
+            ))
+        }
 
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        let networkCeiling = policy.networkMode ?? defaults.network.ceiling
+        let networkMode = NetworkMode.stricter(networkCeiling, project.networkMode ?? networkCeiling)
+        if let requested = project.networkMode, requested != networkMode {
+            reportOverruled("network.mode", requested: requested.rawValue, enforced: networkMode.rawValue)
+        }
 
-            // Section header
-            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
-                section = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-                if !knownSections.contains(section) {
-                    diagnostics.append(ConfigDiagnostic(
-                        line: lineNumber,
-                        message: "unknown section [\(section)] ignored"
-                    ))
-                }
-                continue
-            }
+        let levelFloor = policy.auditLevel ?? defaults.audit.level
+        let level = AuditLevel.stricter(levelFloor, project.auditLevel ?? levelFloor)
+        if let requested = project.auditLevel, requested != level {
+            reportOverruled("audit.level", requested: requested.rawValue, enforced: level.rawValue)
+        }
 
-            // Key = value
-            guard let eqIdx = trimmed.firstIndex(of: "=") else {
-                diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid line ignored"))
-                continue
-            }
-            let key = trimmed[trimmed.startIndex..<eqIdx].trimmingCharacters(in: .whitespaces)
-            var value = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+        let mayRebuild = policy.auditRebuild ?? defaults.audit.rebuild
+        if project.auditRebuild == true, !mayRebuild {
+            reportOverruled("audit.rebuild", requested: "true", enforced: "false")
+        }
 
-            // Strip inline comments (only if not inside quotes)
-            if let commentIdx = value.firstIndex(of: "#") {
-                let beforeComment = value[value.startIndex..<commentIdx]
-                let quoteCount = beforeComment.filter { $0 == "\"" }.count
-                if quoteCount % 2 == 0 {
-                    value = String(beforeComment).trimmingCharacters(in: .whitespaces)
-                }
-            }
-
-            // Strip quotes
-            if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 {
-                value = String(value.dropFirst().dropLast())
-            }
-
-            switch (section, key) {
-            case ("runtime", "node"): nodeVersion = value
-            case ("runtime", "bun"): bunVersion = value
-            case ("vm", "cpus"):
-                if let parsed = Int(value), parsed > 0 {
-                    cpus = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid vm.cpus value '\(value)' ignored"))
-                }
-            case ("vm", "memory"):
-                if let parsed = parseMemory(value), parsed > 0 {
-                    memoryMB = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid vm.memory value '\(value)' ignored"))
-                }
-            case ("network", "mode"):
-                if let parsed = NetworkMode.parse(value) {
-                    networkMode = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid network.mode value '\(value)' ignored"))
-                }
-            case ("watch", "mode"):
-                if let parsed = WatchMode.parse(value) {
-                    watchMode = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid watch.mode value '\(value)' ignored"))
-                }
-            case ("watch", "poll_interval_ms"):
-                if let parsed = Int(value), parsed > 0 {
-                    watchPollIntervalMs = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid watch.poll_interval_ms value '\(value)' ignored"))
-                }
-            case ("audit", "level"):
-                if let parsed = AuditLevel.parse(value) {
-                    auditLevel = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid audit.level value '\(value)' ignored"))
-                }
-            case ("audit", "rebuild"):
-                auditRebuild = parseBool(value, key: "audit.rebuild", line: lineNumber, diagnostics: &diagnostics)
-            case ("audit", "auto_approve_in_ci"):
-                auditAutoApproveCI = parseBool(value, key: "audit.auto_approve_in_ci", line: lineNumber, diagnostics: &diagnostics)
-            case ("audit", "block"):
-                if let parsed = parseArray(value) {
-                    auditBlockSeverities = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid audit.block array ignored"))
-                }
-            case ("audit", "prompt"):
-                if let parsed = parseArray(value) {
-                    auditPromptSeverities = parsed
-                } else {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "invalid audit.prompt array ignored"))
-                }
-            case ("audit", "fix_on_install"):
-                auditFixOnInstall = parseBool(value, key: "audit.fix_on_install", line: lineNumber, diagnostics: &diagnostics)
-            case ("audit", "include_prerelease"):
-                auditIncludePrerelease = parseBool(value, key: "audit.include_prerelease", line: lineNumber, diagnostics: &diagnostics)
-            default:
-                if knownSections.contains(section) {
-                    diagnostics.append(ConfigDiagnostic(line: lineNumber, message: "unknown key \(section).\(key) ignored"))
-                }
-            }
+        let mayAutoApprove = policy.auditAutoApproveInCI ?? defaults.audit.autoApproveInCI
+        if project.auditAutoApproveInCI == true, !mayAutoApprove {
+            reportOverruled("audit.auto_approve_in_ci", requested: "true", enforced: "false")
         }
 
         let config = FendConfig(
-            runtime: RuntimeConfig(node: nodeVersion, bun: bunVersion),
+            runtime: RuntimeConfig(node: project.node, bun: project.bun),
             vm: VMConfig(
-                cpus: cpus ?? VMConfig().cpus,
-                memoryMB: memoryMB ?? VMConfig().memoryMB
+                cpus: project.cpus ?? defaults.vm.cpus,
+                memoryMB: project.memoryMB ?? defaults.vm.memoryMB
             ),
             audit: AuditConfig(
-                level: auditLevel ?? AuditConfig().level,
-                rebuild: auditRebuild ?? AuditConfig().rebuild,
-                autoApproveInCI: auditAutoApproveCI ?? AuditConfig().autoApproveInCI,
-                block: auditBlockSeverities ?? AuditConfig().block,
-                prompt: auditPromptSeverities ?? AuditConfig().prompt,
-                fixOnInstall: auditFixOnInstall ?? AuditConfig().fixOnInstall,
-                includePrerelease: auditIncludePrerelease ?? AuditConfig().includePrerelease
+                level: level,
+                rebuild: mayRebuild && (project.auditRebuild ?? true),
+                autoApproveInCI: mayAutoApprove && (project.auditAutoApproveInCI ?? true),
+                block: HostPolicy.union(policy.auditBlock ?? defaults.audit.block, project.auditBlock ?? []),
+                prompt: HostPolicy.union(policy.auditPrompt ?? defaults.audit.prompt, project.auditPrompt ?? []),
+                fixOnInstall: project.auditFixOnInstall
+                    ?? policy.auditFixOnInstall
+                    ?? defaults.audit.fixOnInstall,
+                includePrerelease: project.auditIncludePrerelease
+                    ?? policy.auditIncludePrerelease
+                    ?? defaults.audit.includePrerelease
             ),
-            network: NetworkConfig(
-                mode: networkMode ?? NetworkConfig().mode
-            ),
+            network: NetworkConfig(mode: networkMode, ceiling: networkCeiling),
             watch: WatchConfig(
-                mode: watchMode ?? WatchConfig().mode,
-                pollIntervalMs: watchPollIntervalMs ?? WatchConfig().pollIntervalMs
+                mode: project.watchMode ?? defaults.watch.mode,
+                pollIntervalMs: project.watchPollIntervalMs ?? defaults.watch.pollIntervalMs
             )
         )
         return ConfigParseResult(config: config, diagnostics: diagnostics)
     }
 
-    private static func parseBool(
-        _ value: String,
-        key: String,
-        line: Int,
-        diagnostics: inout [ConfigDiagnostic]
-    ) -> Bool? {
-        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "true": return true
-        case "false": return false
-        default:
-            diagnostics.append(ConfigDiagnostic(line: line, message: "invalid \(key) boolean '\(value)' ignored"))
-            return nil
-        }
-    }
-
-    private static func parseArray(_ value: String) -> [String]? {
-        var s = value.trimmingCharacters(in: .whitespaces)
-        guard s.hasPrefix("[") && s.hasSuffix("]") else { return nil }
-        s = String(s.dropFirst().dropLast())
-        return s.split(separator: ",").compactMap {
-            var token = $0.trimmingCharacters(in: .whitespaces)
-            if token.hasPrefix("\"") && token.hasSuffix("\"") && token.count >= 2 {
-                token = String(token.dropFirst().dropLast())
-            }
-            return token.isEmpty ? nil : token
-        }
-    }
-
-    private static func parseMemory(_ value: String) -> UInt64? {
-        let upper = value.uppercased()
-        if upper.hasSuffix("GB") {
-            if let n = UInt64(upper.dropLast(2).trimmingCharacters(in: .whitespaces)) {
-                return n * 1024
-            }
-        } else if upper.hasSuffix("MB") {
-            return UInt64(upper.dropLast(2).trimmingCharacters(in: .whitespaces))
-        }
-        return UInt64(value)
-    }
-
     private static func emitDiagnostics(_ diagnostics: [ConfigDiagnostic], path: String) {
-        guard !diagnostics.isEmpty else { return }
         for diagnostic in diagnostics {
             let line = "fend: config warning: \(path):\(diagnostic.line): \(diagnostic.message)\n"
-            if let data = line.data(using: .utf8) {
-                FileHandle.standardError.write(data)
-            }
+            FileHandle.standardError.write(Data(line.utf8))
         }
     }
 }
 
-public struct ConfigParseResult {
-    public let config: FendConfig
-    public let diagnostics: [ConfigDiagnostic]
+struct ConfigParseResult {
+    let config: FendConfig
+    let diagnostics: [ConfigDiagnostic]
 }
 
-public struct ConfigDiagnostic: Equatable {
-    public let line: Int
-    public let message: String
+struct ConfigDiagnostic: Equatable {
+    let line: Int
+    let message: String
 }
 
 public struct RuntimeConfig {
@@ -262,6 +160,9 @@ public struct RuntimeConfig {
 }
 
 public struct VMConfig {
+    /// Memory a VM may be given.
+    public static let memoryRangeMB: ClosedRange<UInt64> = 256...65536
+
     public let cpus: Int
     public let memoryMB: UInt64
 
@@ -283,13 +184,20 @@ public enum NetworkMode: String, Codable {
         default: return nil
         }
     }
+
+    static func stricter(_ lhs: NetworkMode, _ rhs: NetworkMode) -> NetworkMode {
+        lhs == .off || rhs == .off ? .off : .on
+    }
 }
 
 public struct NetworkConfig {
     public let mode: NetworkMode
+    /// The most permissive mode the host policy allows for any run.
+    public let ceiling: NetworkMode
 
-    public init(mode: NetworkMode = .on) {
+    public init(mode: NetworkMode = .on, ceiling: NetworkMode = .on) {
         self.mode = mode
+        self.ceiling = ceiling
     }
 }
 

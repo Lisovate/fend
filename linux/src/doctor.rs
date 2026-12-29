@@ -52,6 +52,7 @@ pub struct HostProbe {
     pub unshare_available: bool,
     pub subuid_configured: Option<bool>,
     pub subgid_configured: Option<bool>,
+    pub virtiofsd_unsupported_flags: Vec<&'static str>,
     pub passt_available: bool,
     pub curl_available: bool,
     pub strings_available: bool,
@@ -92,8 +93,11 @@ fn current_probe_with_builder_checks(
     let virtiofsd = resolve_virtiofsd();
     let rootless_virtiofsd = virtiofsd
         .as_ref()
-        .map(ResolvedVirtiofsd::requires_unshare)
-        .unwrap_or(false);
+        .is_some_and(ResolvedVirtiofsd::requires_unshare);
+    let virtiofsd_unsupported_flags = virtiofsd
+        .as_ref()
+        .map(ResolvedVirtiofsd::unsupported_flags)
+        .unwrap_or_default();
 
     HostProbe {
         os: std::env::consts::OS.to_string(),
@@ -108,6 +112,7 @@ fn current_probe_with_builder_checks(
         unshare_available: !rootless_virtiofsd || command_exists("unshare"),
         subuid_configured: rootless_virtiofsd.then(|| subordinate_id_configured("/etc/subuid")),
         subgid_configured: rootless_virtiofsd.then(|| subordinate_id_configured("/etc/subgid")),
+        virtiofsd_unsupported_flags,
         passt_available: command_exists("passt"),
         curl_available: !include_builder_checks || command_exists("curl"),
         strings_available: !include_builder_checks || command_exists("strings"),
@@ -154,6 +159,10 @@ fn evaluate_with_options(probe: &HostProbe, options: ReportOptions) -> DoctorRep
     let artifacts = RuntimeArtifacts::from_runtime_dir(&probe.runtime_dir);
     let artifacts_missing = !probe.kernel_exists || !probe.initrd_exists || !probe.rootfs_exists;
     let require_passt = options.network == Some(NetworkMode::Passt);
+    let rootless_virtiofsd = probe
+        .virtiofsd
+        .as_ref()
+        .is_some_and(ResolvedVirtiofsd::requires_unshare);
     let mut issues = Vec::new();
 
     if probe.os != "linux" {
@@ -182,24 +191,20 @@ fn evaluate_with_options(probe: &HostProbe, options: ReportOptions) -> DoctorRep
             "Install virtiofsd, or set FEND_VIRTIOFSD to the binary path.",
         ));
     }
-    if probe
-        .virtiofsd
-        .as_ref()
-        .map(ResolvedVirtiofsd::requires_unshare)
-        .unwrap_or(false)
-        && !probe.unshare_available
-    {
+    if !probe.virtiofsd_unsupported_flags.is_empty() {
+        issues.push(format!(
+            "virtiofsd is too old: it does not support {}. Upgrade virtiofsd, or set FEND_VIRTIOFSD to a newer binary.",
+            probe.virtiofsd_unsupported_flags.join(", ")
+        ));
+    }
+    if rootless_virtiofsd && !probe.unshare_available {
         issues.push(package_install_issue(
             probe.distribution.as_ref(),
             PackageHint::Unshare,
             "Install unshare (usually from util-linux) for rootless virtiofsd.",
         ));
     }
-    if probe
-        .virtiofsd
-        .as_ref()
-        .map(ResolvedVirtiofsd::requires_unshare)
-        .unwrap_or(false)
+    if rootless_virtiofsd
         && (probe.subuid_configured == Some(false) || probe.subgid_configured == Some(false))
     {
         issues.push(
@@ -293,12 +298,7 @@ fn evaluate_with_options(probe: &HostProbe, options: ReportOptions) -> DoctorRep
                 .unwrap_or_else(|| "missing".to_string()),
         ),
     ];
-    if probe
-        .virtiofsd
-        .as_ref()
-        .map(ResolvedVirtiofsd::requires_unshare)
-        .unwrap_or(false)
-    {
+    if rootless_virtiofsd {
         fields.push((
             "unshare".to_string(),
             available_value(probe.unshare_available),
@@ -875,6 +875,19 @@ mod tests {
         assert_eq!(field(&report, "subgid"), Some("configured"));
     }
 
+    #[test]
+    fn outdated_virtiofsd_is_a_launch_issue() {
+        let mut probe = linux_probe();
+        probe.virtiofsd_unsupported_flags = vec!["--readonly"];
+
+        for report in [evaluate(&probe), evaluate_launch(&probe, NetworkMode::Off)] {
+            assert_contains(
+                &report.issues,
+                "virtiofsd is too old: it does not support --readonly. Upgrade virtiofsd, or set FEND_VIRTIOFSD to a newer binary.",
+            );
+        }
+    }
+
     fn linux_probe() -> HostProbe {
         HostProbe {
             os: "linux".to_string(),
@@ -892,6 +905,7 @@ mod tests {
             unshare_available: true,
             subuid_configured: None,
             subgid_configured: None,
+            virtiofsd_unsupported_flags: Vec::new(),
             passt_available: true,
             curl_available: true,
             strings_available: true,

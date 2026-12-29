@@ -27,7 +27,8 @@ public enum GuestRuntimePlatform: String, Equatable {
         }
     }
 
-    var usesLegacyToolDirectoryName: Bool {
+    /// arm64 tool directories carry no platform suffix (`node-22.11.0`).
+    var usesUnsuffixedToolDirectoryName: Bool {
         self == .linuxARM64
     }
 

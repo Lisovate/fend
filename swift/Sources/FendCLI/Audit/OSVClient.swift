@@ -22,9 +22,56 @@ struct AdvisoryResult: Codable {
     let advisories: [Advisory]
 }
 
-enum OSVError: Error {
-    case networkError(String)
+/// Any failure to get a complete answer from OSV. Never treated as "no
+/// advisories": callers must not mistake an unchecked package for a clean one.
+enum OSVError: LocalizedError {
     case badResponse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .badResponse(let message): return "OSV.dev lookup failed: \(message)"
+        }
+    }
+}
+
+private struct BatchRequest: Encodable {
+    struct Query: Encodable {
+        struct Package: Encodable {
+            let name: String
+            let ecosystem: String
+        }
+
+        let package: Package
+        let version: String
+        let pageToken: String?
+
+        enum CodingKeys: String, CodingKey {
+            case package
+            case version
+            case pageToken = "page_token"
+        }
+    }
+
+    let queries: [Query]
+}
+
+private struct BatchResponse: Decodable {
+    struct Result: Decodable {
+        struct Vulnerability: Decodable {
+            let id: String
+        }
+
+        /// Absent when the package has no known vulnerabilities.
+        let vulns: [Vulnerability]?
+        let nextPageToken: String?
+
+        enum CodingKeys: String, CodingKey {
+            case vulns
+            case nextPageToken = "next_page_token"
+        }
+    }
+
+    let results: [Result]
 }
 
 /// Client for https://api.osv.dev/v1/querybatch. No auth required.
@@ -38,142 +85,139 @@ enum OSVClient {
     private static let detailConcurrency = 8
 
     /// Query OSV for a batch of npm packages. Returns one AdvisoryResult per
-    /// input package (empty advisories array means clean).
+    /// input package (empty advisories array means clean). Throws unless every
+    /// package and every advisory could be looked up.
     ///
     /// Two-phase because OSV's `querybatch` endpoint returns only `{id, modified}`
     /// per vuln — the severity/summary we need live on the per-ID detail endpoint.
-    /// The ID query is always fresh (cheap, 1 HTTP request regardless of tree
+    /// The ID query is always fresh (cheap, few HTTP requests regardless of tree
     /// size); detail fetches are cached per-ID since advisory data is
     /// effectively immutable.
     static func query(packages: [LockedPackage], cache: AuditCache) async throws -> [AdvisoryResult] {
-        guard !packages.isEmpty else { return [] }
+        let idsByPackage = try await fetchIds(for: packages)
+        let details = try await fetchDetails(ids: Set(idsByPackage.joined()), cache: cache)
 
-        var packageIds: [(LockedPackage, [String])] = []
-        for chunk in packages.chunked(into: batchSize) {
-            let chunkIds = try await queryChunkIds(chunk)
-            packageIds.append(contentsOf: chunkIds)
-        }
-
-        let uniqueIds = Set(packageIds.flatMap { $0.1 })
-        let detailsById = await fetchDetails(ids: Array(uniqueIds), cache: cache)
-
-        return packageIds.map { pkg, ids in
-            AdvisoryResult(
-                package: pkg.name,
-                version: pkg.version,
-                advisories: ids.compactMap { detailsById[$0] }
-            )
+        return try zip(packages, idsByPackage).map { package, ids in
+            let advisories = try ids.map { id -> Advisory in
+                guard let advisory = details[id] else {
+                    throw OSVError.badResponse("no details for \(id)")
+                }
+                return advisory
+            }
+            return AdvisoryResult(package: package.name, version: package.version, advisories: advisories)
         }
     }
 
-    private static func queryChunkIds(_ chunk: [LockedPackage]) async throws -> [(LockedPackage, [String])] {
+    /// Advisory IDs for each package, in the order of `packages`.
+    private static func fetchIds(for packages: [LockedPackage]) async throws -> [[String]] {
+        var ids = [[String]](repeating: [], count: packages.count)
+        var pending: [(index: Int, pageToken: String?)] = packages.indices.map { (index: $0, pageToken: nil) }
+
+        while !pending.isEmpty {
+            let batch = Array(pending.prefix(batchSize))
+            pending.removeFirst(batch.count)
+
+            let results = try await queryBatch(batch.map { item in
+                BatchRequest.Query(
+                    package: .init(name: packages[item.index].name, ecosystem: "npm"),
+                    version: packages[item.index].version,
+                    pageToken: item.pageToken
+                )
+            })
+            for (item, result) in zip(batch, results) {
+                ids[item.index] += (result.vulns ?? []).map(\.id)
+                if let token = result.nextPageToken, !token.isEmpty {
+                    pending.append((index: item.index, pageToken: token))
+                }
+            }
+        }
+        return ids
+    }
+
+    /// Returns exactly one result per query.
+    private static func queryBatch(_ queries: [BatchRequest.Query]) async throws -> [BatchResponse.Result] {
         var request = URLRequest(url: batchEndpoint, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("fend-cli", forHTTPHeaderField: "User-Agent")
+        request.httpBody = try JSONEncoder().encode(BatchRequest(queries: queries))
 
-        let payload: [String: Any] = [
-            "queries": chunk.map { pkg in
-                [
-                    "package": ["name": pkg.name, "ecosystem": "npm"],
-                    "version": pkg.version,
-                ]
-            }
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw OSVError.badResponse("OSV returned non-200")
+        let data = try await send(request)
+        let results: [BatchResponse.Result]
+        do {
+            results = try JSONDecoder().decode(BatchResponse.self, from: data).results
+        } catch {
+            throw OSVError.badResponse("unexpected batch response format")
         }
-
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let resultsArray = obj["results"] as? [[String: Any]] else {
-            throw OSVError.badResponse("OSV response missing 'results'")
+        guard results.count == queries.count else {
+            throw OSVError.badResponse("got \(results.count) results for \(queries.count) packages")
         }
-
-        var out: [(LockedPackage, [String])] = []
-        for (pkg, result) in zip(chunk, resultsArray) {
-            let vulns = (result["vulns"] as? [[String: Any]]) ?? []
-            let ids = vulns.compactMap { $0["id"] as? String }
-            out.append((pkg, ids))
-        }
-        return out
+        return results
     }
 
     /// Fetch full vuln details for each ID. Checks the per-ID cache first;
     /// only IDs we haven't seen before (or whose cache has expired) hit the
     /// network. Concurrent fetches are capped so a huge findings set doesn't
-    /// hammer OSV. Returns ID → Advisory; IDs that failed detail fetch are
-    /// omitted.
-    private static func fetchDetails(ids: [String], cache: AuditCache) async -> [String: Advisory] {
-        guard !ids.isEmpty else { return [:] }
-
-        var results: [String: Advisory] = [:]
-        var missingIds: [String] = []
+    /// hammer OSV. Throws if any ID can't be fetched.
+    private static func fetchDetails(ids: Set<String>, cache: AuditCache) async throws -> [String: Advisory] {
+        var details: [String: Advisory] = [:]
+        var missing: [String] = []
         for id in ids {
             if let cached = cache.loadAdvisory(id: id) {
-                results[id] = cached
+                details[id] = cached
             } else {
-                missingIds.append(id)
+                missing.append(id)
             }
         }
 
-        guard !missingIds.isEmpty else { return results }
-
-        await withTaskGroup(of: (String, Advisory?).self) { group in
-            var running = 0
-            var idx = 0
-
-            while idx < missingIds.count || running > 0 {
-                while running < detailConcurrency && idx < missingIds.count {
-                    let id = missingIds[idx]
-                    idx += 1
-                    running += 1
-                    group.addTask {
-                        (id, try? await fetchOneDetail(id: id))
-                    }
-                }
-                if let (id, adv) = await group.next() {
-                    running -= 1
-                    if let adv = adv {
-                        results[id] = adv
-                        cache.storeAdvisory(adv)
-                    }
+        try await withThrowingTaskGroup(of: Advisory.self) { group in
+            var remaining = missing.makeIterator()
+            for _ in 0..<detailConcurrency {
+                guard let id = remaining.next() else { break }
+                group.addTask { try await fetchDetail(id: id) }
+            }
+            while let advisory = try await group.next() {
+                details[advisory.id] = advisory
+                cache.storeAdvisory(advisory)
+                if let id = remaining.next() {
+                    group.addTask { try await fetchDetail(id: id) }
                 }
             }
         }
-
-        return results
+        return details
     }
 
-    private static func fetchOneDetail(id: String) async throws -> Advisory {
+    private static func fetchDetail(id: String) async throws -> Advisory {
         guard let url = URL(string: vulnEndpoint + id) else {
-            throw OSVError.badResponse("bad vuln id \(id)")
+            throw OSVError.badResponse("invalid advisory ID \(id)")
         }
-        var req = URLRequest(url: url, timeoutInterval: timeout)
-        req.setValue("fend-cli", forHTTPHeaderField: "User-Agent")
-
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw OSVError.badResponse("OSV vuln \(id) returned non-200")
+        let data = try await send(URLRequest(url: url, timeoutInterval: timeout))
+        guard let vuln = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              vuln["id"] is String else {
+            throw OSVError.badResponse("unexpected format for advisory \(id)")
         }
 
-        guard let vuln = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw OSVError.badResponse("OSV vuln \(id) not a JSON object")
-        }
-
-        let summary = (vuln["summary"] as? String) ?? id
-        let severity = extractSeverity(vuln)
-        let fixedVersions = extractFixedVersions(vuln)
         return Advisory(
             id: id,
-            summary: summary,
-            severity: severity,
+            summary: (vuln["summary"] as? String) ?? id,
+            severity: extractSeverity(vuln),
             source: "osv",
             url: "https://osv.dev/vulnerability/\(id)",
-            fixedVersions: fixedVersions
+            fixedVersions: extractFixedVersions(vuln)
         )
+    }
+
+    /// Send a request and return the body of a successful response.
+    private static func send(_ request: URLRequest) async throws -> Data {
+        var request = request
+        request.setValue("fend-cli", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw OSVError.badResponse("not an HTTP response")
+        }
+        guard http.statusCode == 200 else {
+            throw OSVError.badResponse("HTTP \(http.statusCode)")
+        }
+        return data
     }
 
     /// Collect every `fixed` version from the vuln's `affected` schema — across
@@ -255,14 +299,6 @@ enum OSVClient {
         case 4.0..<7.0: return "medium"
         case 0.1..<4.0: return "low"
         default: return "unknown"
-        }
-    }
-}
-
-private extension Array {
-    func chunked(into size: Int) -> [[Element]] {
-        stride(from: 0, to: count, by: size).map {
-            Array(self[$0..<Swift.min($0 + size, count)])
         }
     }
 }

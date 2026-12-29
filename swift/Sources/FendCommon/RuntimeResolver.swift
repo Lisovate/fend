@@ -1,5 +1,9 @@
 import Foundation
 
+/// Serializes installs so VMs booting concurrently in one process never
+/// replace a tool directory another one is about to mount.
+private let runtimeInstallLock = NSLock()
+
 /// Resolve the Node.js version to use and ensure it's downloaded.
 /// Priority: .fend.toml runtime.node > .node-version/.nvmrc > package.json engines.node > host's node version
 public func resolveNodeRuntime(config: FendConfig, projectDir: URL, paths: FendPaths) throws -> URL {
@@ -12,10 +16,14 @@ func resolveNodeRuntime(
     paths: FendPaths,
     platform: GuestRuntimePlatform
 ) throws -> URL {
-    let version = try resolveNodeVersion(config: config, projectDir: projectDir)
+    let version = try validatedSemver(
+        resolveNodeVersion(config: config, projectDir: projectDir), runtime: "node"
+    )
     let nodeDir = paths.nodeDir(version: version, platform: platform)
     let nodeBin = nodeDir.appendingPathComponent("bin/node")
 
+    runtimeInstallLock.lock()
+    defer { runtimeInstallLock.unlock() }
     if FileManager.default.fileExists(atPath: nodeBin.path) {
         return nodeDir
     }
@@ -78,13 +86,14 @@ func hostNodeVersion() -> String? {
 
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     guard let output = String(data: data, encoding: .utf8) else { return nil }
-    let v = output.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "v", with: "")
-    return v.isEmpty ? nil : normalizeNodeVersion(v)
+    let version = normalizeVersion(output)
+    return isFullSemver(version) ? version : nil
 }
 
 /// Normalize a user-facing version token by trimming whitespace and a leading
-/// "v". Partial versions are resolved later against nodejs.org's dist index.
-func normalizeNodeVersion(_ v: String) -> String {
+/// "v". Partial Node.js versions are resolved later against nodejs.org's dist
+/// index.
+func normalizeVersion(_ v: String) -> String {
     var value = v.trimmingCharacters(in: .whitespacesAndNewlines)
     if value.hasPrefix("v") || value.hasPrefix("V") {
         value.removeFirst()
@@ -93,9 +102,14 @@ func normalizeNodeVersion(_ v: String) -> String {
 }
 
 func resolveConcreteNodeVersion(_ requested: String) throws -> String {
-    let normalized = normalizeNodeVersion(requested)
+    let normalized = normalizeVersion(requested)
     if isFullSemver(normalized) {
         return normalized
+    }
+    // Reject anything that isn't a version range before touching the network.
+    let rangeCharacters = CharacterSet(charactersIn: "0123456789.xX*^~<>=|vV+ ")
+    guard normalized.unicodeScalars.allSatisfy({ rangeCharacters.contains($0) }) else {
+        throw FendError.invalidVersion("node '\(requested)' is not a version or version range")
     }
     return try resolveLatestNodeVersion(matching: normalized)
 }
@@ -152,21 +166,11 @@ enum NodeLTS: Decodable, Equatable {
 }
 
 func fetchNodeIndex() throws -> [NodeDistVersion] {
-    let pipe = Pipe()
-    let task = Process()
-    task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    task.arguments = ["-fsSL", "https://nodejs.org/dist/index.json"]
-    task.standardOutput = pipe
-    task.standardError = FileHandle.nullDevice
-    try task.run()
-    task.waitUntilExit()
-
-    guard task.terminationStatus == 0 else {
-        throw FendError.missingRuntime("Failed to fetch Node.js release index from nodejs.org")
-    }
-
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    return try JSONDecoder().decode([NodeDistVersion].self, from: data)
+    let file = FileManager.default.temporaryDirectory
+        .appendingPathComponent("fend-node-index-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try downloadFile(from: URL(string: "https://nodejs.org/dist/index.json")!, to: file)
+    return try JSONDecoder().decode([NodeDistVersion].self, from: Data(contentsOf: file))
 }
 
 func selectLatestNodeVersion(
@@ -174,14 +178,14 @@ func selectLatestNodeVersion(
     in index: [NodeDistVersion],
     preferLTS: Bool = false
 ) -> String? {
-    let normalized = normalizeNodeVersion(requirement)
+    let normalized = normalizeVersion(requirement)
     let matches = index
         .compactMap { entry -> (raw: String, version: SemVer, isLTS: Bool)? in
             guard !entry.version.contains("-"),
                   let version = SemVer(entry.version) else {
                 return nil
             }
-            return (normalizeNodeVersion(entry.version), version, entry.lts.isLTS)
+            return (normalizeVersion(entry.version), version, entry.lts.isLTS)
         }
         .filter { versionSatisfies($0.version, requirement: normalized) }
 
@@ -192,9 +196,23 @@ func selectLatestNodeVersion(
         .raw
 }
 
-private func isFullSemver(_ value: String) -> Bool {
-    let parts = value.split(separator: ".")
-    return parts.count == 3 && parts.allSatisfy { Int($0) != nil }
+/// True only for `MAJOR.MINOR.PATCH` made of ASCII digits.
+func isFullSemver(_ value: String) -> Bool {
+    let digits = UInt8(ascii: "0")...UInt8(ascii: "9")
+    let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+    return parts.count == 3 && parts.allSatisfy { part in
+        !part.isEmpty && part.utf8.allSatisfy { digits.contains($0) }
+    }
+}
+
+/// Gate every version before it becomes part of a download URL or a path under
+/// `~/.fend/tools`: a project-controlled version must not be able to traverse
+/// out of either.
+func validatedSemver(_ version: String, runtime: String) throws -> String {
+    guard isFullSemver(version) else {
+        throw FendError.invalidVersion("\(runtime) '\(version)' is not of the form MAJOR.MINOR.PATCH")
+    }
+    return version
 }
 
 private struct SemVer: Comparable {
@@ -209,7 +227,7 @@ private struct SemVer: Comparable {
     }
 
     init?(_ raw: String) {
-        let normalized = normalizeNodeVersion(raw)
+        let normalized = normalizeVersion(raw)
         guard !normalized.contains("-") else { return nil }
         let core = normalized.split(separator: "+", maxSplits: 1).first ?? Substring(normalized)
         let parts = core.split(separator: ".")
@@ -269,6 +287,32 @@ private func comparatorTokens(in clause: String) -> [String] {
     return tokens
 }
 
+/// The first version above everything `^base` accepts. Nil on overflow.
+private func caretUpperBound(_ base: PartialSemVer) -> SemVer? {
+    if base.major > 0 {
+        return incremented(base.major).map { SemVer($0, 0, 0) }
+    }
+    if let minor = base.minor, minor > 0 {
+        return incremented(minor).map { SemVer(0, $0, 0) }
+    }
+    return incremented(base.patch ?? 0).map { SemVer(0, 0, $0) }
+}
+
+/// The first version above everything `~base` accepts. Nil on overflow.
+private func tildeUpperBound(_ base: PartialSemVer) -> SemVer? {
+    if let minor = base.minor {
+        return incremented(minor).map { SemVer(base.major, $0, 0) }
+    }
+    return incremented(base.major).map { SemVer($0, 0, 0) }
+}
+
+/// `value + 1`, or nil if that overflows. Versions come from the project's
+/// package.json, which must not be able to crash the daemon.
+private func incremented(_ value: Int) -> Int? {
+    let (result, overflow) = value.addingReportingOverflow(1)
+    return overflow ? nil : result
+}
+
 private func comparator(_ rawToken: String, accepts version: SemVer) -> Bool {
     var token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !token.isEmpty, token != "*" else { return true }
@@ -277,26 +321,15 @@ private func comparator(_ rawToken: String, accepts version: SemVer) -> Bool {
     }
 
     if token.hasPrefix("^") {
-        guard let base = parsePartialSemVer(String(token.dropFirst())) else { return false }
-        let lower = base.lowerBound
-        let upper: SemVer
-        if base.major > 0 {
-            upper = SemVer(base.major + 1, 0, 0)
-        } else if let minor = base.minor, minor > 0 {
-            upper = SemVer(0, minor + 1, 0)
-        } else {
-            upper = SemVer(0, 0, (base.patch ?? 0) + 1)
-        }
-        return version >= lower && version < upper
+        guard let base = parsePartialSemVer(String(token.dropFirst())),
+              let upper = caretUpperBound(base) else { return false }
+        return version >= base.lowerBound && version < upper
     }
 
     if token.hasPrefix("~") {
-        guard let base = parsePartialSemVer(String(token.dropFirst())) else { return false }
-        let lower = base.lowerBound
-        let upper = base.minor == nil
-            ? SemVer(base.major + 1, 0, 0)
-            : SemVer(base.major, (base.minor ?? 0) + 1, 0)
-        return version >= lower && version < upper
+        guard let base = parsePartialSemVer(String(token.dropFirst())),
+              let upper = tildeUpperBound(base) else { return false }
+        return version >= base.lowerBound && version < upper
     }
 
     for op in [">=", "<=", ">", "<", "="] {
@@ -322,7 +355,7 @@ private func comparator(_ rawToken: String, accepts version: SemVer) -> Bool {
 }
 
 private func parsePartialSemVer(_ raw: String) -> PartialSemVer? {
-    let normalized = normalizeNodeVersion(raw)
+    let normalized = normalizeVersion(raw)
         .trimmingCharacters(in: .whitespacesAndNewlines)
     guard !normalized.isEmpty else { return nil }
 
@@ -373,10 +406,12 @@ func resolveBunRuntime(
 
     guard hasBunLock || hasBunfig || configuredBun else { return nil }
 
-    let version = try resolveBunVersion(config: config)
+    let version = try validatedSemver(resolveBunVersion(config: config), runtime: "bun")
     let bunDir = paths.bunDir(version: version, platform: platform)
     let bunBin = bunDir.appendingPathComponent("bun")
 
+    runtimeInstallLock.lock()
+    defer { runtimeInstallLock.unlock() }
     if FileManager.default.fileExists(atPath: bunBin.path) {
         return bunDir
     }
@@ -387,10 +422,10 @@ func resolveBunRuntime(
     return bunDir
 }
 
-private func resolveBunVersion(config: FendConfig) throws -> String {
+private func resolveBunVersion(config: FendConfig) -> String {
     // 1. From .fend.toml
     if let v = config.runtime.bun {
-        return v.replacingOccurrences(of: "v", with: "")
+        return normalizeVersion(v)
     }
 
     // 2. From host's bun
@@ -425,91 +460,73 @@ private func resolveBunVersion(config: FendConfig) throws -> String {
 
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         if let output = String(data: data, encoding: .utf8) {
-            let v = output.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "v", with: "")
-            if !v.isEmpty { return v }
+            let version = normalizeVersion(output)
+            if isFullSemver(version) { return version }
         }
     }
 
-    // 3. Default to latest stable
+    // 3. Pinned default
     let defaultVersion = "1.3.9"
     fputs("fend: no host bun found, using default v\(defaultVersion)\n", stderr)
     return defaultVersion
 }
 
 private func downloadBun(version: String, dest: URL, platform: GuestRuntimePlatform) throws {
-    let fm = FileManager.default
-    let zipName = platform.bunArchiveName()
-    let url = URL(string: "https://github.com/oven-sh/bun/releases/download/bun-v\(version)/\(zipName).zip")!
-
-    let tempDir = fm.temporaryDirectory.appendingPathComponent("fend-bun-\(UUID().uuidString)")
-    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-    defer { try? fm.removeItem(at: tempDir) }
-
-    let zipPath = tempDir.appendingPathComponent("\(zipName).zip")
-
-    let curl = Process()
-    curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    curl.arguments = ["-fsSL", "-o", zipPath.path, url.absoluteString]
-    curl.standardOutput = FileHandle.nullDevice
-    curl.standardError = FileHandle(forWritingAtPath: "/dev/null") ?? FileHandle.nullDevice
-    try curl.run()
-    curl.waitUntilExit()
-    guard curl.terminationStatus == 0 else {
-        throw FendError.missingRuntime("Failed to download Bun v\(version) from \(url)")
+    let archive = platform.bunArchiveName()
+    try installArchive(
+        fileName: "\(archive).zip",
+        baseURL: URL(string: "https://github.com/oven-sh/bun/releases/download/bun-v\(version)")!,
+        extractedName: archive,
+        dest: dest
+    ) { file, directory in
+        ("/usr/bin/unzip", ["-q", file.path, "-d", directory.path])
     }
-
-    let unzip = Process()
-    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-    unzip.arguments = ["-q", zipPath.path, "-d", tempDir.path]
-    unzip.standardOutput = FileHandle.nullDevice
-    unzip.standardError = FileHandle.nullDevice
-    try unzip.run()
-    unzip.waitUntilExit()
-    guard unzip.terminationStatus == 0 else {
-        throw FendError.missingRuntime("Failed to extract Bun archive")
-    }
-
-    let extracted = tempDir.appendingPathComponent(zipName)
-    if fm.fileExists(atPath: dest.path) {
-        try fm.removeItem(at: dest)
-    }
-    try fm.moveItem(at: extracted, to: dest)
 }
 
 private func downloadNode(version: String, dest: URL, platform: GuestRuntimePlatform) throws {
-    let fm = FileManager.default
-    let tarName = platform.nodeArchiveName(version: version)
-    let url = URL(string: "https://nodejs.org/dist/v\(version)/\(tarName).tar.xz")!
+    let archive = platform.nodeArchiveName(version: version)
+    try installArchive(
+        fileName: "\(archive).tar.xz",
+        baseURL: URL(string: "https://nodejs.org/dist/v\(version)")!,
+        extractedName: archive,
+        dest: dest
+    ) { file, directory in
+        ("/usr/bin/tar", ["xf", file.path, "-C", directory.path])
+    }
+}
 
-    let tempDir = fm.temporaryDirectory.appendingPathComponent("fend-node-\(UUID().uuidString)")
-    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+/// Download, verify and extract an archive, then move its `extractedName`
+/// directory to `dest`. Nothing is extracted unless the checksum matches.
+private func installArchive(
+    fileName: String,
+    baseURL: URL,
+    extractedName: String,
+    dest: URL,
+    extractor: (_ file: URL, _ directory: URL) -> (tool: String, arguments: [String])
+) throws {
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("fend-download-\(UUID().uuidString)")
+    try fm.createDirectory(
+        at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+    )
     defer { try? fm.removeItem(at: tempDir) }
 
-    let tarPath = tempDir.appendingPathComponent("\(tarName).tar.xz")
+    let file = try downloadVerified(fileName: fileName, baseURL: baseURL, into: tempDir)
 
-    let curl = Process()
-    curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    curl.arguments = ["-fsSL", "-o", tarPath.path, url.absoluteString]
-    curl.standardOutput = FileHandle.nullDevice
-    curl.standardError = FileHandle(forWritingAtPath: "/dev/null") ?? FileHandle.nullDevice
-    try curl.run()
-    curl.waitUntilExit()
-    guard curl.terminationStatus == 0 else {
-        throw FendError.missingRuntime("Failed to download Node.js v\(version) from \(url)")
+    let command = extractor(file, tempDir)
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: command.tool)
+    task.arguments = command.arguments
+    task.standardOutput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+    try task.run()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0 else {
+        throw FendError.missingRuntime("Failed to extract \(fileName)")
     }
 
-    let tar = Process()
-    tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-    tar.arguments = ["xf", tarPath.path, "-C", tempDir.path]
-    try tar.run()
-    tar.waitUntilExit()
-    guard tar.terminationStatus == 0 else {
-        throw FendError.missingRuntime("Failed to extract Node.js archive")
-    }
-
-    let extracted = tempDir.appendingPathComponent(tarName)
     if fm.fileExists(atPath: dest.path) {
         try fm.removeItem(at: dest)
     }
-    try fm.moveItem(at: extracted, to: dest)
+    try fm.moveItem(at: tempDir.appendingPathComponent(extractedName), to: dest)
 }

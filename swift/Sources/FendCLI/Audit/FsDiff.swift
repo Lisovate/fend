@@ -37,11 +37,6 @@ enum FsDiff {
         "__pycache__",
     ]
 
-    /// Snapshot the project tree's file mtimes (excluding heavy dirs).
-    /// Used as the "before" state; after the install, call `changes(since:)`
-    /// to find files written during the command.
-    static func snapshotStart() -> Date { Date() }
-
     /// Return files in `projectDir` whose mtime is newer than `after`.
     /// Skips directories in `skipDirs` to keep the walk cheap.
     static func changes(in projectDir: URL, after: Date) -> FsDiffSummary {

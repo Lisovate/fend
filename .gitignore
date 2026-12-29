@@ -48,6 +48,7 @@ coverage/
 # Built native binaries staged for npm publish
 # (produced by scripts/build-binary.sh, scripts/build-linux-binary.sh)
 packages/*/bin/fend
+packages/*/bin/fend-daemon
 packages/*/libexec/fendd
 
 # Local Fend state

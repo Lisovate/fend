@@ -3,8 +3,9 @@
 
 use std::env;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::ipc::{self, Request, Response, VmConfig, VmStatus};
+use crate::private_dir::ensure_private_dir;
 
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -20,7 +22,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub enum ClientError {
     Io(io::Error),
     Daemon(String),
-    UnexpectedResponse(String),
+    UnexpectedResponse,
     DaemonStartTimeout,
     DaemonBinaryMissing(PathBuf),
 }
@@ -30,8 +32,8 @@ impl fmt::Display for ClientError {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::Daemon(message) => write!(f, "daemon error: {message}"),
-            Self::UnexpectedResponse(message) => {
-                write!(f, "unexpected daemon response: {message}")
+            Self::UnexpectedResponse => {
+                write!(f, "fend-daemon sent an unexpected kind of response")
             }
             Self::DaemonStartTimeout => write!(
                 f,
@@ -67,6 +69,7 @@ pub struct Session {
     pub cid: u32,
     pub run_dir: PathBuf,
     pub booted: bool,
+    pub auth_token: String,
     _keepalive: UnixStream,
 }
 
@@ -75,66 +78,64 @@ pub struct Session {
 /// session and will not reap the VM while it is held.
 pub fn ensure_vm(socket_path: &Path, config: VmConfig) -> Result<Session, ClientError> {
     let mut stream = connect_or_spawn(socket_path)?;
-    ipc::write_message(
-        &mut stream,
-        &Request::EnsureVm {
-            version: ipc::PROTOCOL_VERSION,
-            config,
-        },
-    )?;
-    let response: Response = ipc::read_message(&mut stream)?;
-    match response {
+    let request = Request::EnsureVm {
+        version: ipc::PROTOCOL_VERSION,
+        config,
+    };
+    match round_trip(&mut stream, &request)? {
         Response::VmReady {
             cid,
             run_dir,
             booted,
+            auth_token,
         } => Ok(Session {
             cid,
             run_dir,
             booted,
+            auth_token,
             _keepalive: stream,
         }),
-        Response::Error { message } => Err(ClientError::Daemon(message)),
-        other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
+        _ => Err(ClientError::UnexpectedResponse),
     }
 }
 
 pub fn stop(socket_path: &Path, project: Option<PathBuf>) -> Result<usize, ClientError> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    ipc::write_message(&mut stream, &Request::Stop { project })?;
-    match ipc::read_message::<_, Response>(&mut stream)? {
+    match round_trip(&mut connect(socket_path)?, &Request::Stop { project })? {
         Response::Stopped { count } => Ok(count),
-        Response::Error { message } => Err(ClientError::Daemon(message)),
-        other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
+        _ => Err(ClientError::UnexpectedResponse),
     }
 }
 
 pub fn status(socket_path: &Path) -> Result<Vec<VmStatus>, ClientError> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    ipc::write_message(&mut stream, &Request::Status)?;
-    match ipc::read_message::<_, Response>(&mut stream)? {
+    match round_trip(&mut connect(socket_path)?, &Request::Status)? {
         Response::Status { vms } => Ok(vms),
-        Response::Error { message } => Err(ClientError::Daemon(message)),
-        other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
+        _ => Err(ClientError::UnexpectedResponse),
     }
 }
 
-pub fn shutdown(socket_path: &Path) -> Result<(), ClientError> {
-    let mut stream = match UnixStream::connect(socket_path) {
-        Ok(stream) => stream,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
-        Err(error) => return Err(ClientError::Io(error)),
-    };
-    ipc::write_message(&mut stream, &Request::Shutdown)?;
-    let _: Response = ipc::read_message(&mut stream)?;
-    Ok(())
+fn round_trip(stream: &mut UnixStream, request: &Request) -> Result<Response, ClientError> {
+    match ipc::write_message(stream, request) {
+        // A daemon at its connection limit replies and hangs up without
+        // reading the request; its reply is still there to be read.
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => return Err(error.into()),
+        _ => {}
+    }
+    match ipc::read_message(stream)? {
+        Response::Error { message } => Err(ClientError::Daemon(message)),
+        response => Ok(response),
+    }
+}
+
+fn connect(socket_path: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket_path)?;
+    ipc::verify_peer(&stream)?;
+    Ok(stream)
 }
 
 /// Connect to the daemon, spawning it in the background if no listener is
 /// running on the socket.
 fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, ClientError> {
-    match UnixStream::connect(socket_path) {
+    match connect(socket_path) {
         Ok(stream) => return Ok(stream),
         Err(error)
             if matches!(
@@ -147,21 +148,26 @@ fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, ClientError> {
         Err(error) => return Err(ClientError::Io(error)),
     }
 
-    auto_spawn(socket_path)?;
-    UnixStream::connect(socket_path).map_err(ClientError::Io)
+    auto_spawn()?;
+    wait_for_daemon(socket_path)
 }
 
-fn auto_spawn(socket_path: &Path) -> Result<(), ClientError> {
+fn auto_spawn() -> Result<(), ClientError> {
     let state_dir = ipc::default_state_dir();
-    fs::create_dir_all(&state_dir).ok();
-    let log_path = state_dir.join("daemon.log");
+    ensure_private_dir(&state_dir).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("state directory {}: {error}", state_dir.display()),
+        )
+    })?;
     let stdout = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)?;
+        .mode(0o600)
+        .open(state_dir.join("daemon.log"))?;
     let stderr = stdout.try_clone()?;
 
-    let binary = locate_daemon_binary()?;
+    let binary = locate_daemon_binary();
     let mut command = Command::new(&binary);
     command
         .stdin(Stdio::null())
@@ -169,6 +175,7 @@ fn auto_spawn(socket_path: &Path) -> Result<(), ClientError> {
         .stderr(Stdio::from(stderr));
     // Detach the daemon from the CLI's process group so SIGINT (Ctrl-C) on
     // the CLI does not also kill the daemon.
+    // SAFETY: setsid() is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -177,49 +184,39 @@ fn auto_spawn(socket_path: &Path) -> Result<(), ClientError> {
             Ok(())
         });
     }
-    let mut child = command.spawn().map_err(|error| {
+    // Deliberately never waited on: the daemon outlives this process.
+    command.spawn().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            ClientError::DaemonBinaryMissing(binary.clone())
+            ClientError::DaemonBinaryMissing(binary)
         } else {
             ClientError::Io(error)
         }
     })?;
-    // We don't wait on the daemon — it long-lives past our exit. The Child
-    // struct is dropped without join; the OS reparents the daemon to PID 1
-    // when the CLI exits.
-    drop_without_wait(&mut child);
-
-    poll_for_socket(socket_path, AUTO_SPAWN_TIMEOUT)
+    Ok(())
 }
 
-fn poll_for_socket(socket_path: &Path, timeout: Duration) -> Result<(), ClientError> {
+fn wait_for_daemon(socket_path: &Path) -> Result<UnixStream, ClientError> {
     let start = Instant::now();
-    while start.elapsed() < timeout {
-        if UnixStream::connect(socket_path).is_ok() {
-            return Ok(());
+    while start.elapsed() < AUTO_SPAWN_TIMEOUT {
+        match connect(socket_path) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(ClientError::Io(error));
+            }
+            Err(_) => std::thread::sleep(POLL_INTERVAL),
         }
-        std::thread::sleep(POLL_INTERVAL);
     }
     Err(ClientError::DaemonStartTimeout)
 }
 
-fn locate_daemon_binary() -> Result<PathBuf, ClientError> {
+fn locate_daemon_binary() -> PathBuf {
     if let Some(path) = env::var_os("FEND_DAEMON_BINARY") {
-        return Ok(PathBuf::from(path));
+        return PathBuf::from(path);
     }
-    if let Ok(current) = env::current_exe() {
-        if let Some(parent) = current.parent() {
-            let candidate = parent.join("fend-daemon");
-            if candidate.exists() {
-                return Ok(candidate);
-            }
-        }
-    }
-    // Fall back to PATH lookup; Command::new will resolve it via execvp.
-    Ok(PathBuf::from("fend-daemon"))
-}
-
-fn drop_without_wait(_child: &mut std::process::Child) {
-    // We intentionally do not call .wait() so the daemon survives our exit.
-    // The OS reparents the daemon to PID 1 when the CLI exits.
+    env::current_exe()
+        .ok()
+        .and_then(|current| Some(current.parent()?.join("fend-daemon")))
+        .filter(|candidate| candidate.exists())
+        // Left to a PATH lookup by Command::new.
+        .unwrap_or_else(|| PathBuf::from("fend-daemon"))
 }

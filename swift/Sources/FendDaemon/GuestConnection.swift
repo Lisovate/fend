@@ -2,70 +2,61 @@ import Foundation
 @preconcurrency import Virtualization
 import FendCommon
 
-/// Host-side connection to the fendd guest agent over vsock.
-/// Each GuestConnection wraps one VZVirtioSocketConnection.
+/// Authenticated connection to fendd's command port. Runs one command; closing
+/// it before the command exits makes fendd kill the command.
 public final class GuestConnection {
-    private let connection: VZVirtioSocketConnection
-    public let fd: Int32
+    private static let readyTimeoutMs: Int32 = 10_000
 
-    public init(connection: VZVirtioSocketConnection) {
+    private let connection: VZVirtioSocketConnection
+
+    public var fd: Int32 { connection.fileDescriptor }
+
+    private init(connection: VZVirtioSocketConnection) {
         self.connection = connection
-        self.fd = connection.fileDescriptor
     }
 
-    /// Read the initial Ready message from fendd.
-    public func waitForReady() throws {
-        let frame = try FramedMessage.read(from: fd)
-        guard frame.type == .ready else {
-            throw FendError.protocolError("Expected Ready message, got type \(frame.type.rawValue)")
+    /// Connect, authenticate and wait until fendd is ready for a command.
+    public static func open(to vm: VMInstance) async throws -> GuestConnection {
+        let guest = GuestConnection(connection: try await vm.openStream(port: vsockPort))
+        do {
+            try guest.waitForReady()
+            return guest
+        } catch {
+            guest.close()
+            throw error
         }
     }
 
-    /// Send ExecuteCommand to fendd without reading a response.
-    /// Used by direct mode where the CLI handles the relay loop.
     public func sendCommand(
         cmd: String,
         args: [String],
         env: [String: String],
         cwd: String,
-        tty: Bool = false
+        tty: Bool
     ) throws {
         let command = ExecuteCommand(id: 1, cmd: cmd, args: args, env: env, cwd: cwd, tty: tty)
         let payload = try JSONEncoder().encode(command)
         try FramedMessage(type: .executeCommand, payload: payload).write(to: fd)
     }
 
-    /// Send a command to fendd and stream output to the terminal.
-    /// Returns the command's exit code.
-    public func executeCommand(
-        cmd: String,
-        args: [String],
-        env: [String: String],
-        cwd: String
-    ) throws -> Int32 {
-        try sendCommand(cmd: cmd, args: args, env: env, cwd: cwd)
+    public func close() {
+        connection.close()
+    }
 
-        // Read response frames until we get ExitStatus
-        while true {
-            let response = try FramedMessage.read(from: fd)
+    /// fendd replies as soon as it accepts the token, and hangs up otherwise.
+    private func waitForReady() throws {
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var ready: Int32
+        repeat {
+            ready = poll(&descriptor, 1, Self.readyTimeoutMs)
+        } while ready < 0 && errno == EINTR
+        guard ready > 0 else {
+            throw FendError.timeout("no reply from the guest agent")
+        }
 
-            switch response.type {
-            case .outputData:
-                let output = try JSONDecoder().decode(OutputData.self, from: response.payload)
-                switch output.stream {
-                case .stdout:
-                    FileHandle.standardOutput.write(output.data)
-                case .stderr:
-                    FileHandle.standardError.write(output.data)
-                }
-
-            case .exitStatus:
-                let status = try JSONDecoder().decode(ExitStatus.self, from: response.payload)
-                return status.code
-
-            default:
-                break
-            }
+        let frame = try FramedMessage.read(from: fd)
+        guard frame.type == .ready else {
+            throw FendError.protocolError("expected Ready from the guest agent, got type \(frame.type.rawValue)")
         }
     }
 }

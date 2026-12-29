@@ -1,186 +1,246 @@
 import Foundation
-@preconcurrency import Virtualization
 import FendCommon
 
-/// Manages VM instances, one per project directory.
-/// Handles VM creation, warm pool, and idle timeout.
-public final class VMManager {
-    private enum VMDecision {
-        case use(VMInstance)
-        case resume(VMInstance)
-        case start(VMInstance)
+/// What must match for two runs to share a VM.
+public struct VMKey: Hashable {
+    /// Symlink-free project path, so two spellings can't get two VMs.
+    public let canonicalPath: String
+    public let networkMode: NetworkMode
+    public let isolated: Bool
+
+    public init(projectDir: URL, networkMode: NetworkMode, isolated: Bool) {
+        self.canonicalPath = FendPaths.canonicalPath(for: projectDir)
+        self.networkMode = networkMode
+        self.isolated = isolated
+    }
+}
+
+/// Keeps a VM running for one command. The VM can't be paused or stopped for
+/// being idle until the lease is released.
+public final class VMLease {
+    public let vm: VMInstance
+    private let lock = NSLock()
+    private var onRelease: (() -> Void)?
+
+    init(vm: VMInstance, onRelease: @escaping () -> Void) {
+        self.vm = vm
+        self.onRelease = onRelease
+    }
+
+    deinit {
+        release()
+    }
+
+    /// Give up the VM. Safe to call more than once.
+    public func release() {
+        let action = lock.withLock { () -> (() -> Void)? in
+            defer { onRelease = nil }
+            return onRelease
+        }
+        action?()
+    }
+}
+
+/// Owns the running VMs: boots them on demand, keeps shared ones warm between
+/// commands, and pauses then stops them once idle.
+public final class VMManager: @unchecked Sendable {
+    /// One VM and its usage. Every mutable property is guarded by `lock`.
+    private final class Entry: @unchecked Sendable {
+        let key: VMKey
+        let vm: VMInstance
+        var activeCommands = 1
+        var idleSince = Date()
+        var isPaused = false
+        /// The latest boot, pause or resume. Commands wait for it before using
+        /// the VM, so concurrent commands share a single boot.
+        var transition: Task<Void, Error>
+
+        init(key: VMKey, vm: VMInstance) {
+            self.key = key
+            self.vm = vm
+            self.transition = Task<Void, Error> {
+                try await vm.start()
+                try await vm.waitForReady()
+            }
+        }
     }
 
     private let paths: FendPaths
-    /// Active VMs keyed by project directory path.
-    private var vms: [String: VMInstance] = [:]
+    private var entries: [Entry] = []
     private let lock = NSLock()
 
     public init(paths: FendPaths) {
         self.paths = paths
     }
 
-    /// Get or create a VM for the given project directory.
-    /// Phase 2C fix: insert VM into map before unlocking to prevent double-boot race.
-    public func vmForProject(_ projectDir: URL, config: FendConfig) async throws -> VMInstance {
-        let key = projectDir.standardizedFileURL.path
-        let decision = try lock.withLock { () throws -> VMDecision in
-            if let existing = vms[key] {
-                switch existing.state {
-                case .running, .booting:
-                    return .use(existing)
-                case .paused:
-                    return .resume(existing)
-                case .stopped, .error:
-                    break
-                }
-            }
-
-            // Insert before unlocking so concurrent callers see .booting state (Phase 2C).
-            let vm = try VMInstance(projectDir: projectDir, config: config, paths: paths)
-            vms[key] = vm
-            return .start(vm)
+    /// Get a ready VM for `key`, booting or resuming one if needed.
+    ///
+    /// Isolated keys always get a new VM, which is stopped on release: it held
+    /// secrets, so no other run may use it.
+    public func acquire(_ key: VMKey, config: FendConfig) async throws -> VMLease {
+        let (entry, transition) = try lock.withLock { try claim(key, config: config) }
+        do {
+            try await transition.value
+        } catch {
+            discard(entry)
+            throw error
         }
-
-        switch decision {
-        case .use(let vm):
-            return vm
-        case .resume(let vm):
-            try await vm.resume()
-            return vm
-        case .start(let vm):
-            try await vm.start()
-            return vm
-        }
+        return VMLease(vm: entry.vm) { self.release(entry) }
     }
 
     /// Stop all managed VMs.
     public func stopAll() {
-        let allVMs = lock.withLock {
-            let snapshot = Array(vms.values)
-            vms.removeAll()
-            return snapshot
-        }
-        for vm in allVMs {
-            vm.forceStop()
-        }
+        stop { _ in true }
     }
 
-    /// Reap idle VMs: pause after `pauseAfter` seconds, force-stop after
-    /// `stopAfter` seconds of continued idle. Paused VMs resume in ~100ms
-    /// vs ~800ms cold boot, so the staircase keeps warm resume snappy for
-    /// recent projects without holding memory indefinitely.
+    /// Stop every VM of a project. Returns false if it had none.
+    @discardableResult
+    public func stopVM(forProjectDir dir: String) -> Bool {
+        let path = FendPaths.canonicalPath(for: URL(fileURLWithPath: dir))
+        return stop { $0.key.canonicalPath == path } > 0
+    }
+
+    /// Reap VMs no command is using: pause after `pauseAfter` seconds, stop
+    /// after `stopAfter`. A paused VM resumes much faster than a cold boot, so
+    /// recent projects stay responsive without holding memory indefinitely.
     public func reapIdle(pauseAfter: TimeInterval, stopAfter: TimeInterval) {
-        let (toPause, toStop) = lock.withLock { () -> ([VMInstance], [VMInstance]) in
+        let stopping = lock.withLock { () -> [Entry] in
             let now = Date()
-            var toPause: [VMInstance] = []
-            var toStopKeys: [String] = []
-            for (key, vm) in vms {
-                let idle = now.timeIntervalSince(vm.lastUsed)
-                switch vm.state {
-                case .running where idle > pauseAfter:
-                    toPause.append(vm)
-                case .paused where idle > stopAfter:
-                    toStopKeys.append(key)
-                default:
-                    break
+            var stopping: [Entry] = []
+            for entry in entries where entry.activeCommands == 0 {
+                let idle = now.timeIntervalSince(entry.idleSince)
+                if !entry.vm.isUsable || idle > stopAfter {
+                    stopping.append(entry)
+                } else if !entry.isPaused, idle > pauseAfter {
+                    schedulePause(of: entry)
                 }
             }
-            let toStop = toStopKeys.compactMap { vms.removeValue(forKey: $0) }
-            return (toPause, toStop)
+            entries.removeAll { entry in stopping.contains { $0 === entry } }
+            return stopping
         }
 
-        for vm in toPause {
-            fputs("fend: pausing idle VM for \(vm.projectDir.lastPathComponent)\n", stderr)
-            Task {
-                do {
-                    try await vm.pause()
-                } catch {
-                    fputs("fend: pause failed for \(vm.projectDir.lastPathComponent): \(error)\n", stderr)
-                }
-            }
+        for entry in stopping {
+            fputs("fend: stopping idle VM for \(entry.vm.projectDir.lastPathComponent)\n", stderr)
+            entry.vm.forceStop()
         }
-
-        for vm in toStop {
-            fputs("fend: stopping long-idle VM for \(vm.projectDir.lastPathComponent)\n", stderr)
-            vm.forceStop()
-        }
-    }
-
-    /// Deprecated shim — old daemon timer path.
-    @available(*, deprecated, renamed: "reapIdle(pauseAfter:stopAfter:)")
-    public func stopIdleVMs(olderThan interval: TimeInterval) {
-        reapIdle(pauseAfter: interval, stopAfter: interval * 6)
     }
 
     /// Get status of all running VMs.
     public func status() -> [VMInfo] {
-        let snapshot = lock.withLock { Array(vms.values) }
-
+        let vms = lock.withLock { entries.map(\.vm) }
         let now = Date()
-        return snapshot.map { vm in
+        return vms.map { vm in
             VMInfo(
                 projectDir: vm.projectDir.path,
                 state: vm.state.rawValue,
                 uptimeSeconds: Int(now.timeIntervalSince(vm.startTime)),
-                forwardedPorts: vm.portForwarder?.forwardedPorts ?? []
+                forwardedPorts: vm.forwardedPorts,
+                networkMode: vm.key.networkMode,
+                isolated: vm.key.isolated
             )
         }
     }
 
-    /// Stop the VM for a specific project directory.
-    public func stopVM(forProjectDir dir: String) -> Bool {
-        let key = URL(fileURLWithPath: dir).standardizedFileURL.path
-        guard let vm = lock.withLock({ vms.removeValue(forKey: key) }) else { return false }
-        vm.forceStop()
-        return true
-    }
-
-    /// GC per-project rootfs clones. Removes entries whose project directory
-    /// no longer exists, OR whose rootfs hasn't been touched in `maxAgeDays`.
-    /// Safe to call concurrently with VM boot — protected by `lock` so we
-    /// don't delete a clone for a VM that's about to start using it.
+    /// Reclaim per-project state: disks left behind by processes that died, and
+    /// everything belonging to projects that are gone or haven't booted a VM in
+    /// `maxAgeDays`.
     public func gcProjectState(maxAgeDays: Int = 30) {
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: paths.stateDir, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+        guard let projects = try? fm.contentsOfDirectory(at: paths.stateDir, includingPropertiesForKeys: nil) else {
             return
         }
 
         let cutoff = Date().addingTimeInterval(-Double(maxAgeDays) * 86400)
-        var reclaimed = 0
+        for project in projects {
+            let hash = project.lastPathComponent
+            guard !BootDirectory.removeAbandoned(in: project) else { continue }
 
-        for entry in entries {
-            let hash = entry.lastPathComponent
-            let rootfs = entry.appendingPathComponent("rootfs.img")
-            let pathFile = entry.appendingPathComponent("project-path")
-
-            // Skip if this hash belongs to a live VM.
-            let isLive = lock.withLock {
-                vms.values.contains { FendPaths.projectHash(for: $0.projectDir) == hash }
-            }
-            if isLive { continue }
-
-            // Reason 1: sidecar says the project dir is gone.
-            if let original = try? String(contentsOf: pathFile, encoding: .utf8), !original.isEmpty,
-               !fm.fileExists(atPath: original) {
-                try? fm.removeItem(at: entry)
-                reclaimed += 1
-                fputs("fend: gc reclaimed \(hash) (project dir gone: \(original))\n", stderr)
+            let pathFile = paths.projectPathFile(hash: hash)
+            guard let original = try? String(contentsOf: pathFile, encoding: .utf8),
+                  let attributes = try? fm.attributesOfItem(atPath: pathFile.path),
+                  let lastBoot = attributes[.modificationDate] as? Date else {
                 continue
             }
+            guard !fm.fileExists(atPath: original) || lastBoot < cutoff else { continue }
 
-            // Reason 2: rootfs older than cutoff.
-            if let attrs = try? fm.attributesOfItem(atPath: rootfs.path),
-               let mtime = attrs[.modificationDate] as? Date,
-               mtime < cutoff {
-                try? fm.removeItem(at: entry)
-                reclaimed += 1
-                fputs("fend: gc reclaimed \(hash) (idle for >\(maxAgeDays)d)\n", stderr)
+            try? fm.removeItem(at: project)
+            try? fm.removeItem(at: paths.npmCacheDir(hash: hash))
+            fputs("fend: gc reclaimed state for \(original)\n", stderr)
+        }
+    }
+
+    // MARK: - Private
+
+    /// Reserve a VM for one more command. Call with `lock` held.
+    private func claim(_ key: VMKey, config: FendConfig) throws -> (Entry, Task<Void, Error>) {
+        if !key.isolated, let entry = entries.first(where: { $0.key == key && $0.vm.isUsable }) {
+            entry.activeCommands += 1
+            if entry.isPaused {
+                scheduleResume(of: entry)
+            }
+            return (entry, entry.transition)
+        }
+
+        let entry = Entry(key: key, vm: try VMInstance(key: key, config: config, paths: paths))
+        entries.append(entry)
+        return (entry, entry.transition)
+    }
+
+    /// Call with `lock` held.
+    private func schedulePause(of entry: Entry) {
+        let vm = entry.vm
+        entry.isPaused = true
+        entry.transition = Task<Void, Error> {
+            do {
+                try await vm.pause()
+            } catch {
+                fputs("fend: pause failed for \(vm.projectDir.lastPathComponent): \(error)\n", stderr)
             }
         }
+    }
 
-        if reclaimed > 0 {
-            fputs("fend: gc freed \(reclaimed) stale project rootfs(es)\n", stderr)
+    /// Call with `lock` held.
+    private func scheduleResume(of entry: Entry) {
+        let vm = entry.vm
+        let pause = entry.transition
+        entry.isPaused = false
+        entry.transition = Task<Void, Error> {
+            // The pause may still be in progress. If it failed, resume() has
+            // nothing to do.
+            _ = await pause.result
+            try await vm.resume()
         }
+    }
+
+    private func release(_ entry: Entry) {
+        let shouldStop = lock.withLock { () -> Bool in
+            entry.activeCommands -= 1
+            entry.idleSince = Date()
+            guard entry.key.isolated else { return false }
+            entries.removeAll { $0 === entry }
+            return true
+        }
+        if shouldStop {
+            entry.vm.forceStop()
+        }
+    }
+
+    /// Drop a VM that failed to boot or resume.
+    private func discard(_ entry: Entry) {
+        lock.withLock { entries.removeAll { $0 === entry } }
+        entry.vm.forceStop()
+    }
+
+    @discardableResult
+    private func stop(where shouldStop: (Entry) -> Bool) -> Int {
+        let stopping = lock.withLock { () -> [Entry] in
+            let stopping = entries.filter(shouldStop)
+            entries.removeAll { entry in stopping.contains { $0 === entry } }
+            return stopping
+        }
+        for entry in stopping {
+            entry.vm.forceStop()
+        }
+        return stopping.count
     }
 }

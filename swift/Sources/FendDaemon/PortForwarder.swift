@@ -2,156 +2,138 @@ import Foundation
 @preconcurrency import Virtualization
 import FendCommon
 
-/// Manages TCP port forwarding from the host to a VM.
-/// Connects to fendd's port-event stream (vsock 1025) and creates
-/// TCP proxies on localhost for each detected listening port.
-public final class PortForwarder: @unchecked Sendable {
-    private let vm: VMInstance
-    private var proxies: [UInt16: PortProxy] = [:]
-    private let lock = NSLock()
-    private var monitoring = false
+private let guestConnectTimeout: TimeInterval = 15
 
-    public init(vm: VMInstance) {
+/// Makes the ports a user asked for reachable on localhost while the guest
+/// listens on them. Learns about listening ports from fendd's event stream
+/// (vsock 1025) and relays each TCP connection through vsock 1026.
+public final class PortForwarder: @unchecked Sendable {
+    private static let reconnectDelay: TimeInterval = 1
+
+    private let vm: VMInstance
+    private let allowedPorts: Set<UInt16>
+
+    /// Guards the mutable properties below.
+    private let lock = NSLock()
+    private var isStopped = false
+    private var eventStream: VZVirtioSocketConnection?
+    private var proxies: [UInt16: PortProxy] = [:]
+
+    init(vm: VMInstance, allowedPorts: Set<UInt16>) {
         self.vm = vm
+        self.allowedPorts = allowedPorts
     }
 
-    /// Start monitoring for port events from the VM.
-    public func startMonitoring() {
-        guard !monitoring else { return }
-        monitoring = true
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.monitorLoop()
+    /// Start forwarding in the background. Call at most once.
+    func start() {
+        guard !allowedPorts.isEmpty else { return }
+        Thread.detachNewThread {
+            self.monitorPorts()
         }
     }
 
-    /// Stop all proxies and monitoring.
-    public func stopAll() {
-        monitoring = false
-        lock.lock()
-        let allProxies = proxies.values
-        proxies.removeAll()
-        lock.unlock()
-        for proxy in allProxies {
+    /// Close every listener and forwarded connection. Doesn't block, because it
+    /// may run on the VM's queue.
+    func stop() {
+        let stopping = lock.withLock { () -> [PortProxy] in
+            isStopped = true
+            // Unblocks the read in `handleEvents`.
+            if let eventStream {
+                Darwin.shutdown(eventStream.fileDescriptor, SHUT_RDWR)
+            }
+            defer { proxies = [:] }
+            return Array(proxies.values)
+        }
+        for proxy in stopping {
             proxy.stop()
         }
     }
 
-    /// List currently forwarded ports.
-    public var forwardedPorts: [UInt16] {
-        lock.lock()
-        let ports = Array(proxies.keys.sorted())
-        lock.unlock()
-        return ports
+    /// Guest ports currently reachable on localhost.
+    var forwardedPorts: [UInt16] {
+        lock.withLock { proxies.keys.sorted() }
     }
 
     // MARK: - Private
 
-    private func monitorLoop() {
-        // Exponential backoff with jitter for reconnect attempts.
-        // Reset to base on a successful connect, climb up to cap on failure.
-        let baseDelay: TimeInterval = 1.0
-        let maxDelay: TimeInterval = 30.0
-        var currentDelay = baseDelay
+    private var shouldRun: Bool {
+        vm.isUsable && !lock.withLock { isStopped }
+    }
 
-        while monitoring {
-            guard vm.state == .running else {
-                Thread.sleep(forTimeInterval: 1)
-                continue
-            }
-
-            let semaphore = DispatchSemaphore(value: 0)
-            let connResult = ResultBox<VZVirtioSocketConnection>()
-
-            Task {
-                do {
-                    let conn = try await self.vm.connectToGuest(port: vsockPortEvents)
-                    connResult.set(.success(conn))
-                } catch {
-                    connResult.set(.failure(error))
+    private func monitorPorts() {
+        let vm = self.vm
+        while shouldRun {
+            do {
+                let stream = try runBlocking("port monitor", timeout: guestConnectTimeout) {
+                    try await vm.openStream(port: vsockPortEvents)
                 }
-                semaphore.signal()
+                try handleEvents(from: stream)
+            } catch {
+                logDebug("port monitor disconnected: \(error.localizedDescription)")
             }
-            semaphore.wait()
+            guard shouldRun else { return }
+            Thread.sleep(forTimeInterval: Self.reconnectDelay)
+        }
+    }
 
-            guard let result = connResult.get(), case .success(let conn) = result else {
-                let jitter = Double.random(in: 0.8...1.2)
-                Thread.sleep(forTimeInterval: currentDelay * jitter)
-                currentDelay = min(currentDelay * 2, maxDelay)
-                continue
-            }
+    /// Handle events until `stop` is called or the stream fails. The guest
+    /// starts by reporting the ports that are already open.
+    private func handleEvents(from stream: VZVirtioSocketConnection) throws {
+        lock.withLock { eventStream = stream }
+        defer {
+            // Forget the stream first, so `stop` can't touch a closed descriptor.
+            lock.withLock { eventStream = nil }
+            stream.close()
+        }
 
-            // Connected — reset backoff for the next failure.
-            currentDelay = baseDelay
-
-            let fd = conn.fileDescriptor
-            writeDaemonStatusLine("port monitor connected")
-
-            while monitoring {
-                do {
-                    let frame = try FramedMessage.read(from: fd)
-                    guard frame.type == .portEvent else { continue }
-
-                    let event = try JSONDecoder().decode(PortEvent.self, from: frame.payload)
-                    handlePortEvent(event)
-                } catch {
-                    break
-                }
-            }
-
-            _ = conn
-
-            if monitoring {
-                let jitter = Double.random(in: 0.8...1.2)
-                Thread.sleep(forTimeInterval: currentDelay * jitter)
-                currentDelay = min(currentDelay * 2, maxDelay)
+        while shouldRun {
+            let frame = try FramedMessage.read(from: stream.fileDescriptor)
+            guard frame.type == .portEvent else { continue }
+            let event = try JSONDecoder().decode(PortEvent.self, from: frame.payload)
+            switch event.event {
+            case .opened: openProxy(port: event.port)
+            case .closed: closeProxy(port: event.port)
             }
         }
     }
 
-    private func handlePortEvent(_ event: PortEvent) {
-        switch event.event {
-        case .opened:
-            startProxy(port: event.port)
-        case .closed:
-            stopProxy(port: event.port)
-        }
-    }
-
-    private func startProxy(port: UInt16) {
-        lock.lock()
-        guard proxies[port] == nil else {
-            lock.unlock()
+    private func openProxy(port: UInt16) {
+        guard allowedPorts.contains(port) else {
+            logDebug("not forwarding vm:\(port)")
             return
         }
-
-        let proxy = PortProxy(hostPort: port, vm: vm)
-        proxies[port] = proxy
-        lock.unlock()
-
-        writeDaemonStatusLine("forwarding localhost:\(port) → vm:\(port)")
-        proxy.start()
-    }
-
-    private func stopProxy(port: UInt16) {
-        lock.lock()
-        let proxy = proxies.removeValue(forKey: port)
-        lock.unlock()
-
-        if let proxy {
-            writeDaemonStatusLine("stopped forwarding localhost:\(port)")
-            proxy.stop()
+        lock.withLock {
+            guard !isStopped, proxies[port] == nil else { return }
+            do {
+                proxies[port] = try PortProxy(port: port, vm: vm)
+                logDebug("forwarding localhost:\(port) → vm:\(port)")
+            } catch {
+                logLine("fend: can't forward port \(port): \(error.localizedDescription)")
+            }
         }
     }
+
+    private func closeProxy(port: UInt16) {
+        guard let proxy = lock.withLock({ proxies.removeValue(forKey: port) }) else { return }
+        logDebug("stopped forwarding localhost:\(port)")
+        proxy.stop()
+    }
 }
 
-private func writeDaemonStatusLine(_ line: String) {
-    guard daemonVerboseEnabled() else { return }
+// MARK: - Logging
+
+private func logLine(_ line: String) {
+    // The terminal may be in raw mode when the VM runs inside the CLI.
     let newline = isatty(STDERR_FILENO) != 0 ? "\r\n" : "\n"
-    fputs("debug \(line)" + newline, stderr)
+    fputs(line + newline, stderr)
 }
 
-private func daemonVerboseEnabled() -> Bool {
+private func logDebug(_ line: String) {
+    guard isVerbose() else { return }
+    logLine("debug \(line)")
+}
+
+private func isVerbose() -> Bool {
     let env = ProcessInfo.processInfo.environment
     return truthy(env["FEND_VERBOSE"]) || truthy(env["DEBUG"])
 }
@@ -166,148 +148,158 @@ private func truthy(_ value: String?) -> Bool {
 
 // MARK: - PortProxy
 
-/// TCP proxy for a single port. Listens on localhost:<port> and relays
-/// each connection through vsock port 1026 to the VM.
-/// Phase 2H: connection limit via DispatchSemaphore.
+/// Listens on localhost:<port> and relays each connection to the same port in
+/// the VM, until stopped.
 private final class PortProxy: @unchecked Sendable {
-    let hostPort: UInt16
-    let vm: VMInstance
-    private var listenFd: Int32 = -1
-    private var running = false
-    private let connectionSemaphore = DispatchSemaphore(value: 256)
+    /// Every connection uses two sockets: the TCP client and the guest stream.
+    private static let maxOpenSockets = 512
 
-    init(hostPort: UInt16, vm: VMInstance) {
-        self.hostPort = hostPort
+    private let port: UInt16
+    private let vm: VMInstance
+    private let listener: Int32
+    private let acceptSource: DispatchSourceRead
+
+    /// Guards the mutable properties below.
+    private let lock = NSLock()
+    private var isStopped = false
+    /// Sockets `stop` has to shut down.
+    private var openSockets: Set<Int32> = []
+
+    init(port: UInt16, vm: VMInstance) throws {
+        self.port = port
         self.vm = vm
-    }
+        let listener = try listenOnLocalhost(port: port)
+        self.listener = listener
+        self.acceptSource = DispatchSource.makeReadSource(
+            fileDescriptor: listener,
+            queue: DispatchQueue(label: "sh.fend.port-proxy")
+        )
 
-    func start() {
-        running = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.acceptLoop()
+        acceptSource.setEventHandler { [weak self] in
+            self?.acceptClient()
         }
+        // The descriptor must stay open until the source has let go of it.
+        acceptSource.setCancelHandler {
+            Darwin.close(listener)
+        }
+        acceptSource.resume()
     }
 
     func stop() {
-        running = false
-        if listenFd >= 0 {
-            Darwin.close(listenFd)
-            listenFd = -1
-        }
-    }
-
-    private func acceptLoop() {
-        listenFd = socket(AF_INET, SOCK_STREAM, 0)
-        guard listenFd >= 0 else { return }
-
-        var opt: Int32 = 1
-        setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &opt, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(hostPort).bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(listenFd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            writeDaemonStatusLine("bind localhost:\(hostPort) failed: \(String(cString: strerror(errno)))")
-            Darwin.close(listenFd)
-            listenFd = -1
-            return
-        }
-
-        guard listen(listenFd, 16) == 0 else {
-            Darwin.close(listenFd)
-            listenFd = -1
-            return
-        }
-
-        while running {
-            let clientFd = Darwin.accept(listenFd, nil, nil)
-            if clientFd < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-
-            connectionSemaphore.wait()
-            DispatchQueue.global().async { [weak self] in
-                defer { self?.connectionSemaphore.signal() }
-                self?.handleTcpClient(fd: clientFd)
+        acceptSource.cancel()
+        lock.withLock {
+            isStopped = true
+            for socket in openSockets {
+                Darwin.shutdown(socket, SHUT_RDWR)
             }
         }
     }
 
-    private func handleTcpClient(fd clientFd: Int32) {
-        defer { Darwin.close(clientFd) }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        let connResult = ResultBox<VZVirtioSocketConnection>()
-
-        Task {
-            do {
-                let conn = try await self.vm.connectToGuest(port: vsockPortForward)
-                connResult.set(.success(conn))
-            } catch {
-                connResult.set(.failure(error))
-            }
-            semaphore.signal()
+    private func acceptClient() {
+        let client = Darwin.accept(listener, nil, nil)
+        guard client >= 0 else { return }
+        // Accepted sockets inherit O_NONBLOCK from the listener.
+        _ = fcntl(client, F_SETFL, 0)
+        ignoreSIGPIPE(on: client)
+        Thread.detachNewThread {
+            self.serve(client)
         }
-        semaphore.wait()
-
-        guard let result = connResult.get(), case .success(let vsockConn) = result else { return }
-        let vsockFd = vsockConn.fileDescriptor
-
-        var portBE = hostPort.bigEndian
-        let written = withUnsafeBytes(of: &portBE) { buf in
-            Darwin.write(vsockFd, buf.baseAddress!, 2)
-        }
-        guard written == 2 else { return }
-
-        relay(fd1: clientFd, fd2: vsockFd)
-
-        _ = vsockConn
     }
+
+    private func serve(_ client: Int32) {
+        defer { Darwin.close(client) }
+        guard track(client) else { return }
+        defer { untrack(client) }
+
+        let vm = self.vm
+        let port = self.port
+        do {
+            let guest = try runBlocking("connecting to vm:\(port)", timeout: guestConnectTimeout) {
+                try await vm.openPortForward(guestPort: port)
+            }
+            defer { guest.close() }
+            let guestFd = guest.fileDescriptor
+            guard track(guestFd) else { return }
+            defer { untrack(guestFd) }
+
+            relay(client, guestFd)
+        } catch {
+            logDebug("forwarding a connection to vm:\(port) failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Register a socket for `stop`. Returns false if it must not be used.
+    private func track(_ socket: Int32) -> Bool {
+        lock.withLock {
+            guard !isStopped, openSockets.count < Self.maxOpenSockets else { return false }
+            openSockets.insert(socket)
+            return true
+        }
+    }
+
+    /// Must be called before closing the socket: the descriptor may be reused.
+    private func untrack(_ socket: Int32) {
+        lock.withLock { _ = openSockets.remove(socket) }
+    }
+}
+
+/// Create a non-blocking listener that only this machine can reach.
+private func listenOnLocalhost(port: UInt16) throws -> Int32 {
+    func failure(_ operation: String) -> FendError {
+        FendError.connectionError("\(operation): \(String(cString: strerror(errno)))")
+    }
+
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    guard listener >= 0 else { throw failure("socket") }
+
+    var reuse: Int32 = 1
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = port.bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let bound = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+
+    guard bound == 0, listen(listener, 16) == 0, fcntl(listener, F_SETFL, O_NONBLOCK) == 0 else {
+        let error = failure("listen on localhost:\(port)")
+        Darwin.close(listener)
+        throw error
+    }
+    return listener
 }
 
 // MARK: - Bidirectional relay
 
-/// Relay data between two file descriptors until either side closes.
-/// Phase 2G: uses DispatchGroup instead of bare counter for join synchronization.
-private func relay(fd1: Int32, fd2: Int32) {
-    let group = DispatchGroup()
+/// Copy data both ways until both directions have finished.
+private func relay(_ first: Int32, _ second: Int32) {
+    let finished = DispatchSemaphore(value: 0)
+    // A dedicated thread: relays block for as long as a connection is open and
+    // would exhaust the global queue's thread pool.
+    Thread.detachNewThread {
+        copyData(from: first, to: second)
+        finished.signal()
+    }
+    copyData(from: second, to: first)
+    finished.wait()
+}
 
-    func copyData(from src: Int32, to dst: Int32) {
-        let buf = UnsafeMutableRawPointer.allocate(byteCount: 16384, alignment: 1)
-        defer { buf.deallocate() }
-        while true {
-            let n = Darwin.read(src, buf, 16384)
-            if n <= 0 { break }
-            var offset = 0
-            while offset < n {
-                let w = Darwin.write(dst, buf + offset, n - offset)
-                if w <= 0 { return }
-                offset += w
-            }
+/// Copy until end of file or an error, then pass the end of file on.
+private func copyData(from source: Int32, to destination: Int32) {
+    defer { Darwin.shutdown(destination, SHUT_WR) }
+    var buffer = [UInt8](repeating: 0, count: 16384)
+    while true {
+        let count = Darwin.read(source, &buffer, buffer.count)
+        if count < 0, errno == EINTR { continue }
+        guard count > 0 else { return }
+        do {
+            try writeAllData(fd: destination, data: Data(buffer[..<count]))
+        } catch {
+            return
         }
     }
-
-    group.enter()
-    DispatchQueue.global().async {
-        copyData(from: fd1, to: fd2)
-        Darwin.shutdown(fd2, SHUT_WR)
-        group.leave()
-    }
-
-    group.enter()
-    DispatchQueue.global().async {
-        copyData(from: fd2, to: fd1)
-        Darwin.shutdown(fd1, SHUT_WR)
-        group.leave()
-    }
-
-    group.wait()
 }

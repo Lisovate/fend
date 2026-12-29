@@ -6,39 +6,35 @@ import FendCommon
 /// The guest publishes events on a separate vsock stream so command stdout and
 /// stderr stay untouched.
 public final class NetworkEventCollector: @unchecked Sendable {
+    private static let connectTimeout: TimeInterval = 2
+    private static let maxEvents = 100
+
     private let vm: VMInstance
+
+    /// Guards the mutable properties below.
     private let lock = NSLock()
-    private var running = false
-    private var fd: Int32 = -1
+    private var isStopped = false
+    private var stream: VZVirtioSocketConnection?
     private var events: [NetworkEvent] = []
-    private var seen: Set<NetworkEvent> = []
 
     public init(vm: VMInstance) {
         self.vm = vm
     }
 
+    /// Start collecting in the background. Call at most once.
     public func start() {
-        let shouldStart = lock.withLock { () -> Bool in
-            guard !running else { return false }
-            running = true
-            return true
-        }
-        guard shouldStart else { return }
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.monitorOnce()
+        DispatchQueue.global(qos: .utility).async {
+            self.collect()
         }
     }
 
     public func stop() {
-        let activeFd = lock.withLock { () -> Int32 in
-            running = false
-            let activeFd = fd
-            fd = -1
-            return activeFd
-        }
-        if activeFd >= 0 {
-            Darwin.shutdown(activeFd, SHUT_RDWR)
+        lock.withLock {
+            isStopped = true
+            // Unblocks the read in `collect`, which then closes the stream.
+            if let stream {
+                Darwin.shutdown(stream.fileDescriptor, SHUT_RDWR)
+            }
         }
     }
 
@@ -46,57 +42,32 @@ public final class NetworkEventCollector: @unchecked Sendable {
         lock.withLock { events }
     }
 
-    private var isRunning: Bool {
-        lock.withLock { running }
-    }
-
-    private func monitorOnce() {
-        let semaphore = DispatchSemaphore(value: 0)
-        let connResult = ResultBox<VZVirtioSocketConnection>()
-
-        Task {
-            do {
-                let conn = try await vm.connectToGuest(port: vsockPortNetworkEvents)
-                connResult.set(.success(conn))
-            } catch {
-                connResult.set(.failure(error))
-            }
-            semaphore.signal()
-        }
-
-        guard semaphore.wait(timeout: .now() + .seconds(2)) == .success,
-              let result = connResult.get(),
-              case .success(let conn) = result else {
-            lock.withLock { running = false }
+    private func collect() {
+        let vm = self.vm
+        // The events are only informational, so a failure doesn't affect the run.
+        guard let stream = try? runBlocking("network monitor", timeout: Self.connectTimeout, operation: {
+            try await vm.openStream(port: vsockPortNetworkEvents)
+        }) else {
             return
         }
-
-        lock.withLock { fd = conn.fileDescriptor }
-
-        while isRunning {
-            do {
-                let frame = try FramedMessage.read(from: conn.fileDescriptor)
-                guard frame.type == .networkEvent else { continue }
-                let event = try JSONDecoder().decode(NetworkEvent.self, from: frame.payload)
-                append(event)
-            } catch {
-                break
-            }
+        lock.withLock { self.stream = stream }
+        defer {
+            // Forget the stream first, so `stop` can't touch a closed descriptor.
+            lock.withLock { self.stream = nil }
+            stream.close()
         }
 
-        lock.withLock {
-            if fd == conn.fileDescriptor {
-                fd = -1
-            }
-            running = false
+        while !lock.withLock({ isStopped }) {
+            guard let frame = try? FramedMessage.read(from: stream.fileDescriptor) else { return }
+            guard frame.type == .networkEvent else { continue }
+            guard let event = try? JSONDecoder().decode(NetworkEvent.self, from: frame.payload) else { return }
+            append(event)
         }
-        _ = conn
     }
 
     private func append(_ event: NetworkEvent) {
         lock.withLock {
-            guard !seen.contains(event), events.count < 100 else { return }
-            seen.insert(event)
+            guard events.count < Self.maxEvents, !events.contains(event) else { return }
             events.append(event)
         }
     }

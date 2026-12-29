@@ -1,41 +1,56 @@
 import Foundation
-@preconcurrency import Virtualization
 import FendCommon
 
-final class ResultBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Result<T, Error>?
-
-    func set(_ result: Result<T, Error>) {
-        lock.lock()
-        defer { lock.unlock() }
-        value = result
-    }
-
-    func get() -> Result<T, Error>? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-
-    func force() throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let result = value else {
-            throw FendError.connectionError("internal: result not set after semaphore signal")
-        }
-        return try result.get()
-    }
+/// Written once by the task in `runBlocking` before it signals completion, and
+/// read only after that signal.
+private final class Outcome<T>: @unchecked Sendable {
+    var result: Result<T, Error>?
 }
 
-/// The fend daemon manages VM lifecycles, one VM per project directory.
-/// It listens on a Unix domain socket for CLI requests and relays
+/// Run `operation` from a thread that can't await, and wait for its result.
+/// Must not be called on Swift's cooperative thread pool.
+///
+/// A timeout doesn't cancel the operation; a result that arrives later is
+/// released unused.
+func runBlocking<T>(
+    _ description: String,
+    timeout: TimeInterval,
+    operation: @escaping @Sendable () async throws -> T
+) throws -> T {
+    let outcome = Outcome<T>()
+    let finished = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            outcome.result = .success(try await operation())
+        } catch {
+            outcome.result = .failure(error)
+        }
+        finished.signal()
+    }
+    guard finished.wait(timeout: .now() + timeout) == .success, let result = outcome.result else {
+        throw FendError.timeout("\(description) timed out after \(Int(timeout))s")
+    }
+    return try result.get()
+}
+
+/// How long to wait before accepting again after running out of descriptors.
+let descriptorRetryDelay: TimeInterval = 0.1
+
+/// The fend daemon keeps project VMs warm between commands. It listens on a
+/// Unix domain socket for CLI requests from the user it runs as, and relays
 /// commands to fendd inside the VM.
 public final class Daemon {
+    /// Generous because the first boot may download Node.js or Bun.
+    private static let bootTimeout: TimeInterval = 300
+    private static let connectTimeout: TimeInterval = 15
+
     private let paths: FendPaths
     private let vmManager: VMManager
+    /// Open for as long as the daemon runs. Exiting in any way releases the lock.
+    private var lockFd: Int32 = -1
     private var listenFd: Int32 = -1
-    private var timers: [DispatchSourceTimer] = []
+    /// Signal handlers and timers, retained for the daemon's lifetime.
+    private var sources: [DispatchSourceProtocol] = []
 
     /// How long a VM stays warm before we pause it (seconds).
     private let pauseAfter: TimeInterval = 300 // 5 minutes
@@ -49,9 +64,11 @@ public final class Daemon {
 
     /// Start the daemon, listening on the Unix socket.
     public func start() throws {
+        // Also restricts the socket's directory to the current user (0700).
         try paths.ensureDirectories()
+        try acquireLock()
 
-        // Remove stale socket
+        // Whoever created an existing socket is gone, or we wouldn't have the lock.
         unlink(paths.socketPath.path)
 
         // Create Unix domain socket
@@ -81,6 +98,12 @@ public final class Daemon {
         }
         guard bindResult == 0 else {
             throw FendError.connectionError("bind: \(String(cString: strerror(errno)))")
+        }
+
+        // Nobody can connect before listen(), so there is no window in which the
+        // socket is reachable with looser permissions.
+        guard chmod(paths.socketPath.path, 0o600) == 0 else {
+            throw FendError.connectionError("chmod: \(String(cString: strerror(errno)))")
         }
 
         guard listen(listenFd, 8) == 0 else {
@@ -117,7 +140,7 @@ public final class Daemon {
         }
         timer.resume()
 
-        // GC stale per-project rootfs clones on startup and hourly thereafter.
+        // GC stale per-project state on startup and hourly thereafter.
         vmManager.gcProjectState()
         let gcTimer = DispatchSource.makeTimerSource(queue: .global())
         gcTimer.schedule(deadline: .now() + 3600, repeating: 3600)
@@ -125,22 +148,70 @@ public final class Daemon {
             self?.vmManager.gcProjectState()
         }
         gcTimer.resume()
-        self.timers = [timer, gcTimer]
+        self.sources = [sigintSource, sigtermSource, timer, gcTimer]
 
         fputs("fend: daemon started (pid \(ProcessInfo.processInfo.processIdentifier))\n", stderr)
         fputs("fend: listening on \(paths.socketPath.path)\n", stderr)
 
         // Accept loop (runs forever on main thread)
+        var isOutOfDescriptors = false
         while true {
             let clientFd = Darwin.accept(listenFd, nil, nil)
             if clientFd < 0 {
-                if errno == EINTR { continue }
+                let code = errno
+                // ECONNABORTED: the client hung up before we got to it.
+                if code == EINTR || code == ECONNABORTED { continue }
+                if code == EMFILE || code == ENFILE {
+                    if !isOutOfDescriptors {
+                        fputs("fend: daemon: out of file descriptors, waiting for clients to finish\n", stderr)
+                    }
+                    isOutOfDescriptors = true
+                    // The connection stays pending, so retrying at once would spin.
+                    Thread.sleep(forTimeInterval: descriptorRetryDelay)
+                    continue
+                }
+                fputs("fend: daemon: accept: \(String(cString: strerror(code)))\n", stderr)
                 break
             }
+            isOutOfDescriptors = false
+            guard isCurrentUser(peerOf: clientFd) else {
+                fputs("fend: daemon: rejected connection from another user\n", stderr)
+                Darwin.close(clientFd)
+                continue
+            }
+            ignoreSIGPIPE(on: clientFd)
             DispatchQueue.global().async {
                 self.handleClient(fd: clientFd)
             }
         }
+    }
+
+    /// Become the only daemon, or throw if another one is running. Without this,
+    /// two daemons starting together would delete each other's socket.
+    private func acquireLock() throws {
+        let path = paths.daemonLockPath.path
+        // O_CLOEXEC: a child process must not keep the lock after we exit.
+        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw FendError.connectionError("open \(path): \(String(cString: strerror(errno)))")
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            Darwin.close(fd)
+            throw FendError.connectionError(
+                code == EWOULDBLOCK
+                    ? "another fend daemon is already running"
+                    : "lock \(path): \(String(cString: strerror(code)))"
+            )
+        }
+        lockFd = fd
+    }
+
+    /// Whether the process at the other end of a Unix socket runs as our user.
+    private func isCurrentUser(peerOf socket: Int32) -> Bool {
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        return getpeereid(socket, &uid, &gid) == 0 && uid == geteuid()
     }
 
     // MARK: - Client handling (dispatch on message type)
@@ -158,7 +229,11 @@ public final class Daemon {
 
         switch frame.type {
         case .daemonRun:
-            handleRun(fd: clientFd, frame: frame)
+            do {
+                try handleRun(fd: clientFd, frame: frame)
+            } catch {
+                sendDaemonError(fd: clientFd, message: error.localizedDescription)
+            }
         case .daemonStatus:
             handleStatus(fd: clientFd)
         case .daemonStopVM:
@@ -170,161 +245,109 @@ public final class Daemon {
 
     // MARK: - Run handler
 
-    private func handleRun(fd clientFd: Int32, frame: FramedMessage) {
-        let request: DaemonRunRequest
-        do {
-            request = try JSONDecoder().decode(DaemonRunRequest.self, from: frame.payload)
-        } catch {
-            sendDaemonError(fd: clientFd, message: "Bad request: \(error)")
-            return
-        }
+    /// Run one command. Errors thrown from here are reported to the client.
+    private func handleRun(fd clientFd: Int32, frame: FramedMessage) throws {
+        try requireDaemonProtocolVersion(in: frame.payload)
+        let request = try JSONDecoder().decode(DaemonRunRequest.self, from: frame.payload)
+        let projectDir = URL(fileURLWithPath: request.projectDir, isDirectory: true)
+        let config = try FendConfig.load(from: projectDir)
+        let key = VMKey(
+            projectDir: projectDir,
+            networkMode: try config.networkMode(override: request.networkMode),
+            isolated: request.isolated
+        )
 
-        let projectDir = URL(fileURLWithPath: request.projectDir)
-        let config = FendConfig.load(from: projectDir)
-
-        // Get or create VM (async bridge, with timeout)
-        let semaphore = DispatchSemaphore(value: 0)
-        let vmResult = ResultBox<VMInstance>()
-
-        Task {
-            do {
-                let vm = try await self.vmManager.vmForProject(projectDir, config: config)
-                try await vm.waitForReady()
-                vmResult.set(.success(vm))
-            } catch {
-                vmResult.set(.failure(error))
-            }
-            semaphore.signal()
+        let manager = vmManager
+        let lease = try runBlocking("VM boot", timeout: Self.bootTimeout) {
+            try await manager.acquire(key, config: config)
         }
-        if semaphore.wait(timeout: .now() + .seconds(60)) == .timedOut {
-            sendDaemonError(fd: clientFd, message: "VM boot timed out after 60s")
-            return
-        }
+        defer { lease.release() }
+        let vm = lease.vm
 
-        let vmInstance: VMInstance
-        do {
-            vmInstance = try vmResult.force()
-        } catch {
-            sendDaemonError(fd: clientFd, message: "VM boot failed: \(error)")
-            return
+        let guest = try runBlocking("connecting to the guest agent", timeout: Self.connectTimeout) {
+            try await GuestConnection.open(to: vm)
         }
+        defer { guest.close() }
+        let guestFd = guest.fd
 
-        // Connect to fendd over vsock (async bridge, with timeout)
-        let connResult = ResultBox<VZVirtioSocketConnection>()
-        let sem2 = DispatchSemaphore(value: 0)
-        Task {
-            do {
-                let conn = try await vmInstance.connectToGuest(port: vsockPort)
-                connResult.set(.success(conn))
-            } catch {
-                connResult.set(.failure(error))
-            }
-            sem2.signal()
-        }
-        if sem2.wait(timeout: .now() + .seconds(15)) == .timedOut {
-            sendDaemonError(fd: clientFd, message: "vsock connect timed out after 15s")
-            return
-        }
+        let forwarder = vm.startForwarding(ports: request.allowedPorts)
+        defer { vm.stopForwarding(forwarder) }
 
-        let vsockConn: VZVirtioSocketConnection
-        do {
-            vsockConn = try connResult.force()
-        } catch {
-            sendDaemonError(fd: clientFd, message: "vsock connect failed: \(error)")
-            return
-        }
-
-        let fenddFd = vsockConn.fileDescriptor
-        let networkCollector = NetworkEventCollector(vm: vmInstance)
+        let networkCollector = NetworkEventCollector(vm: vm)
         networkCollector.start()
         defer { networkCollector.stop() }
 
-        // Read Ready from fendd
-        do {
-            let readyFrame = try FramedMessage.read(from: fenddFd)
-            guard readyFrame.type == .ready else {
-                sendDaemonError(fd: clientFd, message: "fendd: expected Ready")
-                return
-            }
-        } catch {
-            sendDaemonError(fd: clientFd, message: "fendd ready failed: \(error)")
-            return
-        }
+        try FramedMessage(type: .ready, payload: Data()).write(to: clientFd)
+        // The guest mounts the workspace at the canonical project path.
+        try guest.sendCommand(
+            cmd: request.cmd,
+            args: request.args,
+            env: request.env,
+            cwd: vm.projectDir.path,
+            tty: request.tty
+        )
 
-        // Send Ready to CLI
-        do {
-            try FramedMessage(type: .ready, payload: Data()).write(to: clientFd)
-        } catch {
-            return
-        }
-
-        // Send ExecuteCommand to fendd
-        do {
-            let execCmd = ExecuteCommand(
-                id: 1,
-                cmd: request.cmd,
-                args: request.args,
-                env: request.env,
-                cwd: request.projectDir,
-                tty: request.tty
-            )
-            let payload = try JSONEncoder().encode(execCmd)
-            try FramedMessage(type: .executeCommand, payload: payload).write(to: fenddFd)
-        } catch {
-            sendDaemonError(fd: clientFd, message: "send command failed: \(error)")
-            return
-        }
-
-        // Spawn forwarding thread: client → fendd
-        let forwardDone = DispatchSemaphore(value: 0)
+        let inputDone = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            defer { forwardDone.signal() }
-            while true {
-                let frame: FramedMessage
+            self.forwardInput(from: clientFd, to: guestFd)
+            // Reached early only if the client hung up. Dropping the guest
+            // connection then makes fendd kill the command.
+            Darwin.shutdown(guestFd, SHUT_RDWR)
+            inputDone.signal()
+        }
+        defer {
+            // Unblock the input thread before the descriptors are closed.
+            Darwin.shutdown(clientFd, SHUT_RD)
+            Darwin.shutdown(guestFd, SHUT_RDWR)
+            inputDone.wait()
+        }
+
+        let exitStatus = try forwardOutput(from: guestFd, to: clientFd)
+        networkCollector.stop()
+        for event in networkCollector.snapshot {
+            let payload = try JSONEncoder().encode(event)
+            try FramedMessage(type: .networkEvent, payload: payload).write(to: clientFd)
+        }
+        try exitStatus.write(to: clientFd)
+    }
+
+    /// Relay stdin, signals and window sizes until either side disconnects.
+    private func forwardInput(from clientFd: Int32, to guestFd: Int32) {
+        while let frame = try? FramedMessage.read(from: clientFd) {
+            switch frame.type {
+            case .inputData, .forwardSignal, .windowSize:
                 do {
-                    frame = try FramedMessage.read(from: clientFd)
+                    try frame.write(to: guestFd)
                 } catch {
-                    break
+                    return
                 }
-                switch frame.type {
-                case .inputData, .forwardSignal, .windowSize:
-                    do {
-                        try frame.write(to: fenddFd)
-                    } catch {
-                        break
-                    }
-                default:
-                    break
-                }
+            default:
+                continue
             }
         }
+    }
 
-        // Relay frames from fendd → client until ExitStatus
-        do {
-            while true {
-                let response = try FramedMessage.read(from: fenddFd)
-                if response.type == .exitStatus {
-                    networkCollector.stop()
-                    for event in networkCollector.snapshot {
-                        let payload = try JSONEncoder().encode(event)
-                        try FramedMessage(type: .networkEvent, payload: payload).write(to: clientFd)
-                    }
-                    try response.write(to: clientFd)
-                    break
-                }
-                try response.write(to: clientFd)
+    /// Relay command output until the command exits. Returns its exit status.
+    private func forwardOutput(from guestFd: Int32, to clientFd: Int32) throws -> FramedMessage {
+        while true {
+            let frame: FramedMessage
+            do {
+                frame = try FramedMessage.read(from: guestFd)
+            } catch {
+                throw FendError.connectionError(
+                    "lost the sandbox before the command finished: \(error.localizedDescription)"
+                )
             }
-        } catch {
-            // Connection closed
+            switch frame.type {
+            case .exitStatus:
+                return frame
+            case .outputData:
+                try frame.write(to: clientFd)
+            default:
+                // Anything else would let the guest impersonate the daemon.
+                continue
+            }
         }
-
-        Darwin.shutdown(clientFd, SHUT_RD)
-        forwardDone.wait()
-
-        vmInstance.lastUsed = Date()
-
-        // Keep vsockConn alive until we're done
-        _ = vsockConn
     }
 
     // MARK: - Status handler
@@ -344,6 +367,7 @@ public final class Daemon {
 
     private func handleStopVM(fd clientFd: Int32, frame: FramedMessage) {
         do {
+            try requireDaemonProtocolVersion(in: frame.payload)
             let request = try JSONDecoder().decode(DaemonStopRequest.self, from: frame.payload)
             let stopped = vmManager.stopVM(forProjectDir: request.projectDir)
             if stopped {
@@ -352,7 +376,7 @@ public final class Daemon {
                 sendDaemonError(fd: clientFd, message: "No VM running for \(URL(fileURLWithPath: request.projectDir).lastPathComponent)")
             }
         } catch {
-            sendDaemonError(fd: clientFd, message: "Bad stop request: \(error)")
+            sendDaemonError(fd: clientFd, message: "Stop failed: \(error.localizedDescription)")
         }
     }
 
@@ -373,6 +397,7 @@ public final class Daemon {
         if listenFd >= 0 {
             Darwin.close(listenFd)
         }
+        // Still ours: no other daemon can replace them before the lock is released.
         unlink(paths.socketPath.path)
         unlink(paths.pidPath.path)
         Foundation.exit(0)
@@ -411,32 +436,36 @@ public func connectToDaemon(socketPath: URL) -> Int32 {
         return -1
     }
 
+    ignoreSIGPIPE(on: fd)
     return fd
 }
 
-/// Auto-start the daemon in the background. Returns true if started.
-public func autoStartDaemon(fendPath: String) -> Bool {
+/// Start the daemon in the background and connect to it. Returns the socket, or
+/// -1 if the daemon didn't come up.
+public func autoStartDaemon(socketPath: URL) -> Int32 {
+    // Not argv[0]: that can be a bare name, which would resolve to a file in the
+    // current directory, i.e. in the untrusted project.
+    guard let executable = Bundle.main.executableURL else { return -1 }
     let task = Process()
-    task.executableURL = URL(fileURLWithPath: fendPath)
+    task.executableURL = executable
     task.arguments = ["daemon", "start"]
     task.standardOutput = FileHandle.nullDevice
     task.standardError = FileHandle.nullDevice
-    task.environment = ProcessInfo.processInfo.environment
 
     do {
         try task.run()
     } catch {
-        return false
+        return -1
     }
 
-    let paths = FendPaths()
+    // The socket file exists before the daemon accepts connections (and may be
+    // left over from an earlier one), so wait for a connection instead.
     for _ in 0..<50 {
         Thread.sleep(forTimeInterval: 0.1)
-        if FileManager.default.fileExists(atPath: paths.socketPath.path) {
-            return true
-        }
+        let fd = connectToDaemon(socketPath: socketPath)
+        if fd >= 0 { return fd }
     }
-    return false
+    return -1
 }
 
 // Foundation marks fork() unavailable on Darwin — call it through a raw

@@ -152,14 +152,14 @@ if [ ! -d "${MODULES_DIR}" ]; then
 
     KPKG_VER=$(echo "${KVER}" | sed 's/-generic//' | sed 's/\(.*\)-\(.*\)/\1-\2.\2/')
     MODULES_DEB="linux-modules-${KVER}_${KPKG_VER}_arm64.deb"
-    MODULES_URL="http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux/${MODULES_DEB}"
+    MODULES_URL="https://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux/${MODULES_DEB}"
 
     echo "  modules: trying ${MODULES_URL}..."
     if curl -fsSL "${MODULES_URL}" -o "${WORK_DIR}/modules.deb" 2>/dev/null; then
         echo "  modules: downloaded, extracting needed modules..."
     else
         echo "  modules: ports.ubuntu.com failed, trying alternate..."
-        MODULES_URL="http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux-hwe-6.8/${MODULES_DEB}"
+        MODULES_URL="https://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux-hwe-6.8/${MODULES_DEB}"
         if ! curl -fsSL "${MODULES_URL}" -o "${WORK_DIR}/modules.deb" 2>/dev/null; then
             echo "  modules: WARNING - could not download kernel modules"
             mkdir -p "${MODULES_DIR}"

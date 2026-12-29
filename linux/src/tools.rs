@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const KNOWN_VIRTIOFSD_PATHS: &[&str] = &[
     "/usr/lib/virtiofsd",
@@ -40,8 +41,35 @@ impl ResolvedVirtiofsd {
         }
     }
 
-    pub fn command(&self, socket: &Path, source: &Path) -> (String, Vec<String>) {
-        match self.mode {
+    /// Flags fend relies on for isolation that this virtiofsd is too old to
+    /// know. Empty if its help text cannot be read; an unknown flag then still
+    /// makes virtiofsd exit instead of sharing files without protection.
+    pub fn unsupported_flags(&self) -> Vec<&'static str> {
+        let Ok(output) = Command::new(&self.path).arg("--help").output() else {
+            return Vec::new();
+        };
+        let mut help = output.stdout;
+        help.extend(output.stderr);
+        self.flags_missing_from(&String::from_utf8_lossy(&help))
+    }
+
+    fn flags_missing_from(&self, help: &str) -> Vec<&'static str> {
+        if !help.contains("--socket-path") {
+            return Vec::new();
+        }
+        let required: &[&str] = match self.mode {
+            VirtiofsdMode::Direct => &["--readonly"],
+            VirtiofsdMode::RootlessUnshare => &["--readonly", "--translate-uid", "--translate-gid"],
+        };
+        required
+            .iter()
+            .copied()
+            .filter(|flag| !help.contains(flag))
+            .collect()
+    }
+
+    pub fn command(&self, socket: &Path, source: &Path, readonly: bool) -> (String, Vec<String>) {
+        let (program, mut args) = match self.mode {
             VirtiofsdMode::Direct => (
                 self.path.display().to_string(),
                 vec![
@@ -63,9 +91,17 @@ impl ResolvedVirtiofsd {
                     source.display().to_string(),
                     "--sandbox".to_string(),
                     "chroot".to_string(),
+                    // The host user is root inside the user namespace. Present
+                    // its files to the guest as the unprivileged guest user.
+                    "--translate-uid=map:1000:0:1".to_string(),
+                    "--translate-gid=map:1000:0:1".to_string(),
                 ],
             ),
+        };
+        if readonly {
+            args.push("--readonly".to_string());
         }
+        (program, args)
     }
 }
 
@@ -189,7 +225,7 @@ mod tests {
         assert_eq!(resolved.mode, VirtiofsdMode::RootlessUnshare);
         assert!(resolved.display_value().contains("rootless via unshare"));
         assert_eq!(
-            resolved.command(Path::new("/tmp/share.sock"), Path::new("/workspace")),
+            resolved.command(Path::new("/tmp/share.sock"), Path::new("/workspace"), true),
             (
                 "unshare".to_string(),
                 vec![
@@ -202,9 +238,53 @@ mod tests {
                     "/workspace".to_string(),
                     "--sandbox".to_string(),
                     "chroot".to_string(),
+                    "--translate-uid=map:1000:0:1".to_string(),
+                    "--translate-gid=map:1000:0:1".to_string(),
+                    "--readonly".to_string(),
                 ]
             )
         );
+    }
+
+    #[test]
+    fn direct_mode_adds_readonly_only_when_requested() {
+        let virtiofsd = ResolvedVirtiofsd::direct("virtiofsd");
+        let socket = Path::new("/tmp/share.sock");
+        let source = Path::new("/tools");
+
+        let (program, writable) = virtiofsd.command(socket, source, false);
+        let (_, readonly) = virtiofsd.command(socket, source, true);
+
+        assert_eq!(program, "virtiofsd");
+        assert_eq!(
+            writable,
+            [
+                "--socket-path=/tmp/share.sock",
+                "--cache=auto",
+                "-o",
+                "source=/tools"
+            ]
+        );
+        assert_eq!(readonly[..4], writable[..]);
+        assert_eq!(readonly[4..], ["--readonly"]);
+    }
+
+    #[test]
+    fn unsupported_flags_depend_on_mode_and_readable_help() {
+        let direct = ResolvedVirtiofsd::direct("virtiofsd");
+        let rootless = ResolvedVirtiofsd {
+            path: PathBuf::from("/usr/lib/virtiofsd"),
+            mode: VirtiofsdMode::RootlessUnshare,
+        };
+        let old = "--socket-path <PATH>\n--readonly\n";
+
+        assert!(direct.flags_missing_from(old).is_empty());
+        assert_eq!(
+            rootless.flags_missing_from(old),
+            ["--translate-uid", "--translate-gid"]
+        );
+        assert_eq!(direct.flags_missing_from("--socket-path"), ["--readonly"]);
+        assert!(direct.flags_missing_from("permission denied").is_empty());
     }
 
     struct TestDir {

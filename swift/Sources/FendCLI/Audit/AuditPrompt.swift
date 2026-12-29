@@ -1,30 +1,29 @@
 import Foundation
 
-enum AuditDecision {
+/// Outcome of an install-time audit. Raw values are written to the activity log.
+enum AuditDecision: String, CaseIterable {
     case clean          // no findings
-    case approved       // findings, user approved (or CI auto-approved)
-    case blocked        // findings at or above block severity
-    case denied         // user pressed N at prompt
-    case skipped        // audit.level = off, or no lockfile found
+    case approved       // findings, allowed by the policy or the user
+    case blocked        // findings with a severity in audit.block
+    case denied         // declined by the user
+    case skipped        // not audited: audit.level = off, or not an npm install
+    case failed         // the audit could not be completed
 }
 
+/// Result of a completed audit.
 struct AuditReport {
     let totalPackages: Int
     let findings: [(LockedPackage, [Advisory])]
-    let decision: AuditDecision
-    /// Wall-clock time the network audit took. Propagates from AuditEngine.run
-    /// so the printer can say "(1.1s)" without passing it separately.
+    /// Wall-clock time the network audit took.
     let elapsedSeconds: Double
 
     init(
         totalPackages: Int,
         findings: [(LockedPackage, [Advisory])],
-        decision: AuditDecision,
         elapsedSeconds: Double = 0
     ) {
         self.totalPackages = totalPackages
         self.findings = findings
-        self.decision = decision
         self.elapsedSeconds = elapsedSeconds
     }
 
@@ -51,8 +50,10 @@ struct AuditReport {
 /// stays clean for scripting. Reads a single line from /dev/tty (not stdin)
 /// so piped input doesn't force a decision.
 enum AuditPrompt {
-    /// Read a single y/N answer from /dev/tty. Default is N (empty/Enter = no).
-    static func readYN() -> Bool {
+    /// Ask whether install scripts may run despite findings. Defaults to no.
+    static func confirmScripts() -> Bool {
+        TerminalUI.blank()
+        fputs("Run install scripts anyway? [y/N] ", stderr)
         guard let tty = fopen("/dev/tty", "r") else {
             TerminalUI.blank()
             TerminalUI.warning("no tty available", detail: "denying by default")
@@ -71,9 +72,7 @@ enum AuditPrompt {
     }
 
     /// Unified report — one block per package, advisories nested under a
-    /// header that carries the fix (or the reason there isn't one). Replaces
-    /// the old `printFindings` + `printFixPlan` pair so every surface shows
-    /// the same layout.
+    /// header that carries the fix (or the reason there isn't one).
     static func printReport(_ report: AuditReport, plan: FixPlan) {
         if report.findings.isEmpty {
             let time = report.elapsedSeconds > 0
@@ -243,16 +242,14 @@ extension AuditPrompt {
         return ans.isEmpty || ans == "y" || ans == "yes"
     }
 
-    /// Install-flow variant: after the audit has findings AND we have a fix
-    /// plan, ask the user whether to apply the fixes first (and then proceed
-    /// with their original install), skip the fix and continue with the
-    /// original install anyway, or cancel entirely.
-    /// Returns `.apply`, `.skip`, or `.cancel`.
+    /// Install-flow variant: ask whether to apply the fixes before install
+    /// scripts run, continue without them, or cancel. None of the answers
+    /// approves the remaining findings; the audit policy still applies.
     static func askFixBeforeInstall(plan: FixPlan) -> FixInstallChoice {
         let count = plan.safeCount
         let word = count == 1 ? "fix" : "fixes"
         TerminalUI.blank()
-        fputs("Apply \(count) \(word) before installing? [Y/n/c (cancel)] ", stderr)
+        fputs("Apply \(count) \(word) before running install scripts? [Y/n/c (cancel)] ", stderr)
 
         guard let tty = fopen("/dev/tty", "r") else {
             return .skip

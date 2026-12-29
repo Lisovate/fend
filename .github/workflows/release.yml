@@ -1,8 +1,13 @@
 name: Release
 
 # Triggered on annotated tag push (e.g., v0.1.0-alpha.1).
-# Builds signed/notarized macOS arm64 + Linux x64 binaries, then publishes
-# all three npm packages with Sigstore provenance and creates a GitHub release.
+# Builds signed/notarized macOS arm64 + Linux x64 binaries, then publishes the
+# macOS and root npm packages with Sigstore provenance and creates a GitHub
+# release.
+#
+# Linux npm publishing is PAUSED: @fendsh/cli-linux-x64 does not work without
+# a prebuilt runtime bundle. The Linux binaries are still built and kept as a
+# workflow artifact. npm skips the missing optional dependency on install.
 #
 # ────────────────────────────────────────────────────────────────────
 # BEFORE FIRST USE — required GitHub secrets (Settings → Secrets → Actions):
@@ -135,7 +140,8 @@ jobs:
           retention-days: 7
 
   # ────────────────────────────────────────────────────────────────
-  # Job 2 — Linux x64: build host fend (musl) + guest fendd (aarch64-musl)
+  # Job 2 — Linux x64: build host fend + fend-daemon and guest fendd (musl).
+  # The guest is a KVM VM, so fendd has to match the host architecture.
   # ────────────────────────────────────────────────────────────────
   build-linux-x64:
     name: build-linux-x64
@@ -148,7 +154,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl
 
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -160,24 +166,26 @@ jobs:
             linux -> target
             fendd -> target
 
-      - name: Build host (x86_64-musl) and guest (aarch64-musl)
+      - name: Build host and guest binaries (x86_64-musl)
         run: |
           set -euo pipefail
 
-          # cd into each crate so its .cargo/config.toml is picked up.
-          # fendd/.cargo/config.toml sets linker = "rust-lld" for the
-          # aarch64-musl cross — without this, host ld tries to link
-          # aarch64 objects and fails with "Relocations in generic ELF
-          # (EM: 183)". --manifest-path keeps cwd at the workspace root
-          # and silently bypasses the config.
-          (cd linux && cargo build --release --target x86_64-unknown-linux-musl --bin fend)
-          (cd fendd && cargo build --release --target aarch64-unknown-linux-musl --bin fendd)
+          TARGET="x86_64-unknown-linux-musl"
+          # cd into each crate so its .cargo/config.toml, if any, is picked up.
+          (cd linux && cargo build --release --locked --target "$TARGET" --bin fend --bin fend-daemon)
+          (cd fendd && cargo build --release --locked --target "$TARGET" --bin fendd)
 
+          # fend starts the fend-daemon that sits next to it.
           PLATFORM_DIR="packages/cli-linux-x64"
           mkdir -p "$PLATFORM_DIR/bin" "$PLATFORM_DIR/libexec"
-          cp "linux/target/x86_64-unknown-linux-musl/release/fend" "$PLATFORM_DIR/bin/fend"
-          cp "fendd/target/aarch64-unknown-linux-musl/release/fendd" "$PLATFORM_DIR/libexec/fendd"
-          chmod +x "$PLATFORM_DIR/bin/fend" "$PLATFORM_DIR/libexec/fendd"
+          cp "linux/target/$TARGET/release/fend" "$PLATFORM_DIR/bin/fend"
+          cp "linux/target/$TARGET/release/fend-daemon" "$PLATFORM_DIR/bin/fend-daemon"
+          cp "fendd/target/$TARGET/release/fendd" "$PLATFORM_DIR/libexec/fendd"
+
+          for binary in bin/fend bin/fend-daemon libexec/fendd; do
+            chmod +x "$PLATFORM_DIR/$binary"
+            readelf -h "$PLATFORM_DIR/$binary" | grep -q 'Machine:.*X86-64'
+          done
 
       - name: Upload linux-x64 artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -187,8 +195,8 @@ jobs:
           retention-days: 7
 
   # ────────────────────────────────────────────────────────────────
-  # Job 3 — publish all three packages to npm with provenance,
-  #          then create the GitHub release
+  # Job 3 — publish the macOS and root packages to npm with provenance,
+  #          then create the GitHub release (Linux npm is paused, see top)
   # ────────────────────────────────────────────────────────────────
   publish:
     name: publish
@@ -210,18 +218,12 @@ jobs:
           name: cli-darwin-arm64
           path: packages/cli-darwin-arm64/
 
-      - name: Download linux-x64 artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: cli-linux-x64
-          path: packages/cli-linux-x64/
-
       - name: Verify artifacts and version match
         run: |
           set -euo pipefail
+          # upload-artifact does not preserve the executable bit.
+          chmod +x packages/cli-darwin-arm64/bin/fend
           test -x packages/cli-darwin-arm64/bin/fend
-          test -x packages/cli-linux-x64/bin/fend
-          test -x packages/cli-linux-x64/libexec/fendd
 
           ROOT_VERSION=$(node -p "require('./package.json').version")
           TAG_VERSION="${GITHUB_REF#refs/tags/v}"
@@ -257,12 +259,6 @@ jobs:
         working-directory: packages/cli-darwin-arm64
         run: npm publish --provenance --access public --tag "${{ steps.tag.outputs.tag }}"
 
-      - name: Publish @fendsh/cli-linux-x64
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        working-directory: packages/cli-linux-x64
-        run: npm publish --provenance --access public --tag "${{ steps.tag.outputs.tag }}"
-
       - name: Publish @fendsh/cli (root)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -281,7 +277,6 @@ jobs:
           VERSION="${GITHUB_REF#refs/tags/v}"
           npm dist-tag add "@fendsh/cli@${VERSION}" latest
           npm dist-tag add "@fendsh/cli-darwin-arm64@${VERSION}" latest
-          npm dist-tag add "@fendsh/cli-linux-x64@${VERSION}" latest
 
       - name: Create GitHub release
         env:

@@ -1,26 +1,44 @@
 import Foundation
 import FendCommon
 
-// MARK: - Signal state for forwarding
+// MARK: - Signal forwarding
 
-/// Holds the active connection fd so the SIGINT handler can forward signals.
-/// Thread-safe: fd and ttyMode are protected by NSLock (Phase 2B fix).
+/// Holds the active connection fd so signal handlers can reach the running
+/// command.
 final class SignalState: @unchecked Sendable {
+    static let shared = SignalState()
+
     private let lock = NSLock()
     private var _fd: Int32 = -1
-    private var _ttyMode: Bool = false
+    /// Retained because a released source stops delivering signals.
+    private var sources: [DispatchSourceSignal] = []
 
     var fd: Int32 {
         get { lock.withLock { _fd } }
         set { lock.withLock { _fd = newValue } }
     }
 
-    var ttyMode: Bool {
-        get { lock.withLock { _ttyMode } }
-        set { lock.withLock { _ttyMode = newValue } }
+    /// Forward Ctrl+C and, on a terminal, window size changes for the rest of
+    /// the process. Ctrl+C exits if no command is running. Call at most once.
+    func startForwarding(isTTY: Bool) {
+        handle(SIGINT) { fd in
+            guard fd >= 0 else { Foundation.exit(130) }
+            sendSignal(SIGINT, to: fd)
+        }
+        if isTTY {
+            handle(SIGWINCH) { fd in
+                if fd >= 0 { sendWindowSize(to: fd) }
+            }
+        }
     }
 
-    static let shared = SignalState()
+    private func handle(_ number: Int32, _ action: @escaping (Int32) -> Void) {
+        signal(number, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+        source.setEventHandler { action(self.fd) }
+        source.resume()
+        lock.withLock { sources.append(source) }
+    }
 }
 
 // MARK: - Terminal helpers
@@ -98,35 +116,85 @@ func sendWindowSize(to fd: Int32) {
 
 // MARK: - Stdin/Signal helpers
 
-/// Start a background thread that reads stdin and sends InputData frames to fd.
-/// Returns a DispatchWorkItem that can be cancelled to stop forwarding.
-func startStdinForwarding(fd: Int32) -> DispatchWorkItem {
-    let workItem = DispatchWorkItem {
-        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
-        defer { buf.deallocate() }
+/// Sends stdin to a running command on a background thread.
+///
+/// Stops promptly even while no input is available. A thread left blocked in
+/// read() would swallow the answer to the next prompt or the next command's
+/// input.
+final class StdinForwarder: @unchecked Sendable {
+    private let input: Int32
+    private let output: Int32
+    /// Closing the write end wakes the thread.
+    private let wakeup = Pipe()
+    private let finished = DispatchSemaphore(value: 0)
 
-        while !Thread.current.isCancelled {
-            let n = Darwin.read(STDIN_FILENO, buf, 8192)
-            if n <= 0 {
-                let eof = InputData(id: 1, data: Data())
-                if let payload = try? JSONEncoder().encode(eof) {
-                    try? FramedMessage(type: .inputData, payload: payload).write(to: fd)
-                }
-                break
-            }
-            let chunk = Data(bytes: buf, count: n)
-            let msg = InputData(id: 1, data: chunk)
-            if let payload = try? JSONEncoder().encode(msg) {
-                do {
-                    try FramedMessage(type: .inputData, payload: payload).write(to: fd)
-                } catch {
-                    break
-                }
-            }
+    init(to output: Int32, from input: Int32 = STDIN_FILENO) {
+        self.input = input
+        self.output = output
+        Thread.detachNewThread {
+            self.forward()
+            self.finished.signal()
         }
     }
-    DispatchQueue.global().async(execute: workItem)
-    return workItem
+
+    /// Stop and wait for the thread to let go of both descriptors. Call once.
+    func stop() {
+        try? wakeup.fileHandleForWriting.close()
+        finished.wait()
+    }
+
+    private func forward() {
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while waitForInput() {
+            let count = Darwin.read(input, &buffer, buffer.count)
+            if count < 0, errno == EINTR { continue }
+            // Empty data tells the guest that stdin has ended.
+            let chunk = Data(buffer[..<max(count, 0)])
+            guard send(chunk), count > 0 else { return }
+        }
+    }
+
+    /// Returns false once `stop` was called. Uses select() because poll()
+    /// doesn't support terminals on macOS.
+    private func waitForInput() -> Bool {
+        let wakeupFd = wakeup.fileHandleForReading.fileDescriptor
+        while true {
+            var readable = fd_set()
+            readable.insert(input)
+            readable.insert(wakeupFd)
+            if select(max(input, wakeupFd) + 1, &readable, nil, nil, nil) >= 0 {
+                return !readable.contains(wakeupFd)
+            }
+            // read() reports any error other than an interruption.
+            if errno != EINTR { return true }
+        }
+    }
+
+    private func send(_ data: Data) -> Bool {
+        do {
+            let payload = try JSONEncoder().encode(InputData(id: 1, data: data))
+            try FramedMessage(type: .inputData, payload: payload).write(to: output)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Swift doesn't import the FD_SET and FD_ISSET macros. Descriptors must be
+/// below FD_SETSIZE (1024).
+private extension fd_set {
+    mutating func insert(_ fd: Int32) {
+        withUnsafeMutableBytes(of: &self) { bytes in
+            bytes[Int(fd / 8)] |= UInt8(1) << UInt8(fd % 8)
+        }
+    }
+
+    func contains(_ fd: Int32) -> Bool {
+        withUnsafeBytes(of: self) { bytes in
+            bytes[Int(fd / 8)] & (UInt8(1) << UInt8(fd % 8)) != 0
+        }
+    }
 }
 
 /// Send a ForwardSignal frame to the given fd.

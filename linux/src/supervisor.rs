@@ -1,3 +1,5 @@
+//! Starts, supervises, and stops the QEMU and virtiofsd processes of one VM.
+
 use std::fmt;
 use std::fs;
 use std::io;
@@ -6,10 +8,14 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::auth;
+use crate::private_dir::ensure_private_dir;
 use crate::qemu::{LaunchPlan, SharePlan};
 
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STOP_KILL_TIMEOUT: Duration = Duration::from_secs(1);
+const QEMU_LABEL: &str = "qemu";
+const VIRTIOFSD_LABEL_PREFIX: &str = "virtiofsd-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessIo {
@@ -64,6 +70,8 @@ pub trait ProcessSpawner {
 pub struct SupervisorOptions {
     pub socket_timeout: Duration,
     pub poll_interval: Duration,
+    /// How long QEMU has to stay up before a launch counts as successful.
+    pub qemu_settle_time: Duration,
     pub qemu_io: ProcessIo,
 }
 
@@ -72,6 +80,8 @@ impl Default for SupervisorOptions {
         Self {
             socket_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_millis(100),
+            // Costs nothing in practice: the guest takes longer than this to boot.
+            qemu_settle_time: Duration::from_millis(500),
             qemu_io: ProcessIo::Inherit,
         }
     }
@@ -108,7 +118,8 @@ pub enum SupervisorError {
     ProcessExited {
         label: String,
         status: ProcessExit,
-        log_path: PathBuf,
+        /// `None` when the process wrote to the terminal instead.
+        log_path: Option<PathBuf>,
     },
 }
 
@@ -166,11 +177,11 @@ impl fmt::Display for SupervisorError {
                 status,
                 log_path,
             } => {
-                write!(
-                    f,
-                    "{label} exited before becoming ready ({status}); see {}",
-                    log_path.display()
-                )
+                write!(f, "{label} exited before becoming ready ({status})")?;
+                match log_path {
+                    Some(path) => write!(f, "; see {}", path.display()),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -258,20 +269,32 @@ impl<S: ProcessSpawner> Supervisor<S> {
     ) -> Result<RunningVm<S::Child>, SupervisorError> {
         prepare_plan_paths(plan)?;
 
-        let mut virtiofsd = Vec::new();
-        let mut sockets = Vec::new();
-        let mut pid_files = Vec::new();
+        // Existing sockets mean another VM may own this run dir. Check before
+        // writing anything so its auth image is left alone.
+        if let Some(share) = plan.shares.iter().find(|share| share.socket.exists()) {
+            return Err(SupervisorError::SocketAlreadyExists(share.socket.clone()));
+        }
+
+        let auth_token = auth::generate_token()
+            .map_err(|source| SupervisorError::io("generate guest auth token", None, source))?;
+
+        // Dropping `vm` on any early return stops whatever was started so far.
+        let mut vm = RunningVm {
+            qemu: None,
+            virtiofsd: Vec::new(),
+            sockets: Vec::new(),
+            pid_files: Vec::new(),
+            auth_image: plan.auth_image.clone(),
+            auth_token,
+        };
+        auth::write_image(&vm.auth_image, &vm.auth_token).map_err(|source| {
+            SupervisorError::io("write auth image", Some(vm.auth_image.clone()), source)
+        })?;
 
         for share in &plan.shares {
-            if share.socket.exists() {
-                cleanup_pid_files(&pid_files);
-                cleanup_children(&mut virtiofsd);
-                return Err(SupervisorError::SocketAlreadyExists(share.socket.clone()));
-            }
-
             let (program, args) = share.virtiofsd_command();
             let spec = ProcessSpec {
-                label: format!("virtiofsd-{}", share.name),
+                label: format!("{VIRTIOFSD_LABEL_PREFIX}{}", share.name),
                 program,
                 args,
                 io: ProcessIo::Log(share.log.clone()),
@@ -280,96 +303,70 @@ impl<S: ProcessSpawner> Supervisor<S> {
                 .spawner
                 .spawn(&spec)
                 .map_err(|source| SupervisorError::io("spawn virtiofsd", None, source))?;
-
-            if let Err(error) = wait_for_socket(
+            let pid = child.id();
+            let ready = wait_for_socket(
                 &mut child,
                 &spec.label,
                 &share.socket,
                 &share.log,
                 &self.options,
-            ) {
-                cleanup_child(&mut child);
-                cleanup_pid_files(&pid_files);
-                cleanup_children(&mut virtiofsd);
-                cleanup_sockets(&sockets);
-                return Err(error);
-            }
-
-            let pid_file = pid_file_path(&plan.run_dir, &spec.label);
-            if let Err(source) = write_pid_file(&pid_file, child.id()) {
-                cleanup_child(&mut child);
-                cleanup_pid_files(&pid_files);
-                cleanup_children(&mut virtiofsd);
-                cleanup_sockets(&sockets);
-                return Err(SupervisorError::io(
-                    "write pid file",
-                    Some(pid_file),
-                    source,
-                ));
-            }
-
-            pid_files.push(pid_file);
-            sockets.push(share.socket.clone());
-            virtiofsd.push(child);
+            );
+            vm.sockets.push(share.socket.clone());
+            vm.virtiofsd.push(child);
+            ready?;
+            vm.record_pid(&plan.run_dir, &spec.label, pid)?;
         }
 
         let qemu_spec = ProcessSpec {
-            label: "qemu".to_string(),
+            label: QEMU_LABEL.to_string(),
             program: plan.qemu_program.to_string(),
             args: plan.qemu_args.clone(),
             io: self.options.qemu_io.clone(),
         };
-        let qemu = match self.spawner.spawn(&qemu_spec) {
-            Ok(child) => child,
-            Err(source) => {
-                cleanup_pid_files(&pid_files);
-                cleanup_children(&mut virtiofsd);
-                cleanup_sockets(&sockets);
-                return Err(SupervisorError::io("spawn qemu", None, source));
-            }
-        };
+        let qemu = self
+            .spawner
+            .spawn(&qemu_spec)
+            .map_err(|source| SupervisorError::io("spawn qemu", None, source))?;
+        let pid = qemu.id();
+        vm.qemu = Some(qemu);
+        vm.record_pid(&plan.run_dir, &qemu_spec.label, pid)?;
+        vm.ensure_qemu_stays_up(&qemu_spec, &self.options)?;
 
-        let qemu_pid_file = pid_file_path(&plan.run_dir, &qemu_spec.label);
-        if let Err(source) = write_pid_file(&qemu_pid_file, qemu.id()) {
-            let mut qemu = qemu;
-            cleanup_child(&mut qemu);
-            cleanup_pid_files(&pid_files);
-            cleanup_children(&mut virtiofsd);
-            cleanup_sockets(&sockets);
-            return Err(SupervisorError::io(
-                "write pid file",
-                Some(qemu_pid_file),
-                source,
-            ));
-        }
-        pid_files.push(qemu_pid_file);
-
-        Ok(RunningVm {
-            qemu: Some(qemu),
-            virtiofsd,
-            sockets,
-            pid_files,
-            cleaned_up: false,
-        })
+        Ok(vm)
     }
 }
 
-#[derive(Debug)]
+/// A supervised VM. Dropping it stops all processes and removes its sockets,
+/// pidfiles, and auth image.
 pub struct RunningVm<C: ManagedChild> {
     qemu: Option<C>,
     virtiofsd: Vec<C>,
     sockets: Vec<PathBuf>,
     pid_files: Vec<PathBuf>,
-    cleaned_up: bool,
+    auth_image: PathBuf,
+    auth_token: String,
+}
+
+// Leaves out the auth token so it cannot end up in logs.
+impl<C: ManagedChild> fmt::Debug for RunningVm<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningVm")
+            .field("qemu_pid", &self.qemu.as_ref().map(ManagedChild::id))
+            .finish_non_exhaustive()
+    }
 }
 
 impl<C: ManagedChild> RunningVm<C> {
-    pub fn qemu_id(&self) -> Option<u32> {
-        self.qemu.as_ref().map(ManagedChild::id)
+    /// Secret that authenticates host connections to this VM's guest agent.
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
-    pub fn virtiofsd_count(&self) -> usize {
-        self.virtiofsd.len()
+    /// Whether the QEMU process is still alive.
+    pub fn is_running(&mut self) -> bool {
+        self.qemu
+            .as_mut()
+            .is_some_and(|qemu| matches!(qemu.try_wait(), Ok(None)))
     }
 
     pub fn wait_for_qemu(&mut self) -> io::Result<ProcessExit> {
@@ -379,57 +376,71 @@ impl<C: ManagedChild> RunningVm<C> {
         qemu.wait()
     }
 
-    pub fn stop(mut self) {
-        self.cleanup();
+    /// Fail if QEMU exits right after starting, e.g. because its vsock CID is
+    /// taken. Connecting to that CID would reach someone else's VM.
+    fn ensure_qemu_stays_up(
+        &mut self,
+        spec: &ProcessSpec,
+        options: &SupervisorOptions,
+    ) -> Result<(), SupervisorError> {
+        let Some(qemu) = self.qemu.as_mut() else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        loop {
+            if let Some(status) = qemu
+                .try_wait()
+                .map_err(|source| SupervisorError::io("check qemu status", None, source))?
+            {
+                return Err(SupervisorError::ProcessExited {
+                    label: spec.label.clone(),
+                    status,
+                    log_path: match &spec.io {
+                        ProcessIo::Log(path) => Some(path.clone()),
+                        ProcessIo::Inherit => None,
+                    },
+                });
+            }
+            if start.elapsed() >= options.qemu_settle_time {
+                return Ok(());
+            }
+            thread::sleep(options.poll_interval);
+        }
     }
 
-    fn cleanup(&mut self) {
-        if self.cleaned_up {
-            return;
-        }
-        if let Some(mut qemu) = self.qemu.take() {
-            cleanup_child(&mut qemu);
-        }
-        cleanup_children(&mut self.virtiofsd);
-        cleanup_pid_files(&self.pid_files);
-        cleanup_sockets(&self.sockets);
-        self.cleaned_up = true;
+    fn record_pid(&mut self, run_dir: &Path, label: &str, pid: u32) -> Result<(), SupervisorError> {
+        let path = run_dir.join(format!("{label}.pid"));
+        self.pid_files.push(path.clone());
+        fs::write(&path, format!("{pid}\n"))
+            .map_err(|source| SupervisorError::io("write pid file", Some(path), source))
     }
 }
 
 impl<C: ManagedChild> Drop for RunningVm<C> {
     fn drop(&mut self) {
-        self.cleanup();
+        for child in self.qemu.iter_mut().chain(&mut self.virtiofsd) {
+            cleanup_child(child);
+        }
+        for path in self.pid_files.iter().chain([&self.auth_image]) {
+            let _ = fs::remove_file(path);
+        }
+        for socket in &self.sockets {
+            if path_is_socket(socket) {
+                let _ = fs::remove_file(socket);
+            }
+        }
     }
 }
 
 fn prepare_plan_paths(plan: &LaunchPlan) -> Result<(), SupervisorError> {
-    fs::create_dir_all(&plan.run_dir).map_err(|source| {
-        SupervisorError::io("create run directory", Some(plan.run_dir.clone()), source)
+    // Sockets, pidfiles, and the auth image all live directly in the run dir.
+    ensure_private_dir(&plan.run_dir).map_err(|source| {
+        SupervisorError::io("prepare run directory", Some(plan.run_dir.clone()), source)
     })?;
-    fs::create_dir_all(&plan.log_dir).map_err(|source| {
-        SupervisorError::io("create log directory", Some(plan.log_dir.clone()), source)
+    ensure_private_dir(&plan.log_dir).map_err(|source| {
+        SupervisorError::io("prepare log directory", Some(plan.log_dir.clone()), source)
     })?;
-
-    for share in &plan.shares {
-        prepare_share_source(share)?;
-        if let Some(parent) = share.socket.parent() {
-            fs::create_dir_all(parent).map_err(|source| {
-                SupervisorError::io(
-                    "create socket directory",
-                    Some(parent.to_path_buf()),
-                    source,
-                )
-            })?;
-        }
-        if let Some(parent) = share.log.parent() {
-            fs::create_dir_all(parent).map_err(|source| {
-                SupervisorError::io("create log directory", Some(parent.to_path_buf()), source)
-            })?;
-        }
-    }
-
-    Ok(())
+    plan.shares.iter().try_for_each(prepare_share_source)
 }
 
 fn prepare_share_source(share: &SharePlan) -> Result<(), SupervisorError> {
@@ -489,7 +500,7 @@ fn wait_for_socket<C: ManagedChild>(
             return Err(SupervisorError::ProcessExited {
                 label: label.to_string(),
                 status,
-                log_path: log_path.to_path_buf(),
+                log_path: Some(log_path.to_path_buf()),
             });
         }
         if start.elapsed() >= options.socket_timeout {
@@ -531,12 +542,6 @@ fn path_is_socket(path: &Path) -> bool {
     }
 }
 
-fn cleanup_children<C: ManagedChild>(children: &mut Vec<C>) {
-    for child in children {
-        cleanup_child(child);
-    }
-}
-
 fn cleanup_child<C: ManagedChild>(child: &mut C) {
     match child.try_wait() {
         Ok(Some(_)) => {}
@@ -550,120 +555,131 @@ fn cleanup_child<C: ManagedChild>(child: &mut C) {
     let _ = child.wait();
 }
 
-fn cleanup_sockets(sockets: &[PathBuf]) {
-    for socket in sockets {
-        if path_is_socket(socket) {
-            let _ = fs::remove_file(socket);
-        }
-    }
-}
-
-fn cleanup_pid_files(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn pid_file_path(run_dir: &Path, label: &str) -> PathBuf {
-    run_dir.join(format!("{label}.pid"))
-}
-
-fn write_pid_file(path: &Path, pid: u32) -> io::Result<()> {
-    fs::write(path, format!("{pid}\n"))
-}
-
+/// Stop the processes recorded in `run_dir` by a supervisor that is gone.
 pub fn stop_run_dir(run_dir: &Path, timeout: Duration) -> Result<StopReport, SupervisorError> {
-    let pid_files = pid_files_in_run_dir(run_dir)?;
+    stop_run_dir_with(run_dir, timeout, &pid_runs_program)
+}
+
+/// `is_program(pid, name)` guards every signal: a stale pidfile may name a PID
+/// that now belongs to an unrelated process.
+fn stop_run_dir_with(
+    run_dir: &Path,
+    timeout: Duration,
+    is_program: &dyn Fn(u32, &str) -> bool,
+) -> Result<StopReport, SupervisorError> {
     let mut report = StopReport::default();
 
-    for pid_file in pid_files {
-        let label = pid_file
-            .file_stem()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_else(|| pid_file.display().to_string());
-        let Some(pid) = read_pid_file(&pid_file)? else {
-            let _ = fs::remove_file(&pid_file);
-            report.stale.push(label);
-            continue;
+    for (label, program, pid_file) in recorded_processes(run_dir)? {
+        let stopped = match read_pid_file(&pid_file)? {
+            Some(pid) => {
+                terminate_pid(pid, timeout, &|| is_program(pid, program)).map_err(|source| {
+                    SupervisorError::io("stop process", Some(pid_file.clone()), source)
+                })?
+            }
+            None => false,
         };
-
-        if terminate_pid(pid, timeout)
-            .map_err(|source| SupervisorError::io("stop process", Some(pid_file.clone()), source))?
-        {
+        if stopped {
             report.terminated.push(label);
         } else {
             report.stale.push(label);
         }
-
         let _ = fs::remove_file(&pid_file);
     }
 
+    let _ = fs::remove_file(auth::image_path(run_dir));
     cleanup_run_dir_sockets(run_dir)?;
     Ok(report)
 }
 
-fn pid_files_in_run_dir(run_dir: &Path) -> Result<Vec<PathBuf>, SupervisorError> {
+/// Program a pidfile label stands for, or `None` if fend does not write it.
+fn expected_program(label: &str) -> Option<&'static str> {
+    if label == QEMU_LABEL {
+        Some("qemu-system-x86_64")
+    } else if label.starts_with(VIRTIOFSD_LABEL_PREFIX) {
+        Some("virtiofsd")
+    } else {
+        None
+    }
+}
+
+/// Label, expected program, and pidfile of each recorded process, QEMU first.
+fn recorded_processes(
+    run_dir: &Path,
+) -> Result<Vec<(String, &'static str, PathBuf)>, SupervisorError> {
     let entries = fs::read_dir(run_dir).map_err(|source| {
         SupervisorError::io("read run directory", Some(run_dir.to_path_buf()), source)
     })?;
-    let mut paths = entries
+    let mut processes = entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("pid"))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let label = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".pid")?
+                .to_string();
+            let program = expected_program(&label)?;
+            Some((label, program, path))
+        })
         .collect::<Vec<_>>();
-    paths.sort_by_key(|path| {
-        let name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        (name != "qemu.pid", name.to_string())
-    });
-    Ok(paths)
+    processes.sort_by_key(|(label, ..)| (label != QEMU_LABEL, label.clone()));
+    Ok(processes)
 }
 
 fn read_pid_file(path: &Path) -> Result<Option<u32>, SupervisorError> {
     let contents = fs::read_to_string(path)
         .map_err(|source| SupervisorError::io("read pid file", Some(path.to_path_buf()), source))?;
-    let pid = contents.trim();
-    if pid.is_empty() {
-        return Ok(None);
-    }
-    match pid.parse::<u32>() {
-        Ok(pid) => Ok(Some(pid)),
-        Err(_) => Ok(None),
+    // kill() treats zero and negative PIDs as process groups.
+    Ok(contents
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| (1..=i32::MAX as u32).contains(pid)))
+}
+
+/// Whether `/proc/<pid>/cmdline` shows `program` running, either directly or
+/// through the `unshare` wrapper. False for exited and zombie processes.
+fn pid_runs_program(pid: u32, program: &str) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmdline| cmdline_runs_program(&cmdline, program))
+}
+
+fn cmdline_runs_program(cmdline: &[u8], program: &str) -> bool {
+    let mut names = cmdline
+        .split(|byte| *byte == 0)
+        .map(|arg| arg.rsplit(|byte| *byte == b'/').next().unwrap_or(arg));
+    match names.next() {
+        Some(b"unshare") => names.any(|name| name == program.as_bytes()),
+        Some(name) => name == program.as_bytes(),
+        None => false,
     }
 }
 
-fn terminate_pid(pid: u32, timeout: Duration) -> io::Result<bool> {
-    if !send_signal(pid, libc::SIGTERM)? {
+/// Stop `pid`, escalating to SIGKILL after `timeout`. Returns false without
+/// signaling anything when `pid` is not the target process.
+fn terminate_pid(pid: u32, timeout: Duration, is_target: &dyn Fn() -> bool) -> io::Result<bool> {
+    if !is_target() || !send_signal(pid, libc::SIGTERM)? {
         return Ok(false);
     }
-
-    if wait_for_pid_exit(pid, timeout)? {
-        return Ok(true);
+    if !wait_until_gone(is_target, timeout) && send_signal(pid, libc::SIGKILL)? {
+        wait_until_gone(is_target, STOP_KILL_TIMEOUT);
     }
-
-    if send_signal(pid, libc::SIGKILL)? {
-        let _ = wait_for_pid_exit(pid, STOP_KILL_TIMEOUT)?;
-    }
-
     Ok(true)
 }
 
-fn wait_for_pid_exit(pid: u32, timeout: Duration) -> io::Result<bool> {
+fn wait_until_gone(is_target: &dyn Fn() -> bool, timeout: Duration) -> bool {
     let start = Instant::now();
-    loop {
-        if !process_exists(pid)? {
-            return Ok(true);
-        }
+    while is_target() {
         if start.elapsed() >= timeout {
-            return Ok(false);
+            return false;
         }
         thread::sleep(STOP_POLL_INTERVAL);
     }
+    true
 }
 
 fn send_signal(pid: u32, signal: libc::c_int) -> io::Result<bool> {
+    // SAFETY: kill() has no memory-safety requirements.
     let ret = unsafe { libc::kill(pid as i32, signal) };
     if ret == 0 {
         return Ok(true);
@@ -672,20 +688,6 @@ fn send_signal(pid: u32, signal: libc::c_int) -> io::Result<bool> {
     let error = io::Error::last_os_error();
     match error.raw_os_error() {
         Some(libc::ESRCH) => Ok(false),
-        _ => Err(error),
-    }
-}
-
-fn process_exists(pid: u32) -> io::Result<bool> {
-    let ret = unsafe { libc::kill(pid as i32, 0) };
-    if ret == 0 {
-        return Ok(true);
-    }
-
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ESRCH) => Ok(false),
-        Some(libc::EPERM) => Ok(true),
         _ => Err(error),
     }
 }
@@ -724,10 +726,19 @@ mod tests {
         let mut supervisor = Supervisor::with_spawner(spawner, fast_options());
 
         {
-            let vm = supervisor.launch_plan(&plan).unwrap();
+            let mut vm = supervisor.launch_plan(&plan).unwrap();
 
-            assert_eq!(vm.qemu_id(), Some(4));
-            assert_eq!(vm.virtiofsd_count(), 3);
+            assert!(vm.is_running());
+            assert_eq!(auth::read_image(&plan.auth_image).unwrap(), vm.auth_token());
+            assert_eq!(mode(&plan.auth_image), 0o600);
+            assert_eq!(mode(&plan.run_dir), 0o700);
+            assert!(!format!("{vm:?}").contains(vm.auth_token()));
+            assert!(!state
+                .borrow()
+                .calls
+                .iter()
+                .flat_map(|call| &call.args)
+                .any(|arg| arg.contains(vm.auth_token())));
             assert!(path_is_socket(&plan.shares[0].socket));
             assert!(plan.run_dir.join("virtiofsd-workspace.pid").exists());
             assert!(plan.run_dir.join("virtiofsd-cache.pid").exists());
@@ -757,6 +768,27 @@ mod tests {
         assert!(state.children.iter().all(|child| child.borrow().killed));
         assert!(state.children.iter().all(|child| child.borrow().waited));
         assert!(!plan.shares[0].socket.exists());
+        assert!(!plan.auth_image.exists());
+        assert!(!plan.run_dir.join("qemu.pid").exists());
+    }
+
+    #[test]
+    fn launch_plan_leaves_a_busy_run_dir_untouched() {
+        let temp = TestDir::new("busy");
+        let plan = sample_plan(temp.path());
+        fs::create_dir_all(&plan.run_dir).unwrap();
+        fs::write(&plan.shares[2].socket, b"in use").unwrap();
+        fs::write(&plan.auth_image, b"other vm").unwrap();
+        let spawner = FakeSpawner::new().with_socket_creation(true);
+        let state = spawner.state.clone();
+        let mut supervisor = Supervisor::with_spawner(spawner, fast_options());
+
+        let error = supervisor.launch_plan(&plan).unwrap_err();
+
+        assert!(matches!(error, SupervisorError::SocketAlreadyExists(_)));
+        assert!(state.borrow().calls.is_empty());
+        assert_eq!(fs::read(&plan.auth_image).unwrap(), b"other vm");
+        assert!(plan.shares[2].socket.exists());
     }
 
     #[test]
@@ -844,6 +876,7 @@ mod tests {
         assert!(state.children.iter().all(|child| child.borrow().killed));
         assert!(state.children.iter().all(|child| child.borrow().waited));
         assert!(!plan.shares[0].socket.exists());
+        assert!(!plan.auth_image.exists());
     }
 
     #[test]
@@ -866,16 +899,52 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_qemu_leaves_sidecars_for_drop_cleanup() {
-        let temp = TestDir::new("wait");
+    fn launch_plan_fails_and_cleans_up_when_qemu_exits_immediately() {
+        let temp = TestDir::new("qemu-exit");
         let plan = sample_plan(temp.path());
+        let log = plan.log_dir.join("qemu.log");
         let spawner = FakeSpawner::new()
             .with_socket_creation(true)
             .with_exited_label("qemu");
         let state = spawner.state.clone();
+        let mut supervisor = Supervisor::with_spawner(
+            spawner,
+            SupervisorOptions {
+                qemu_io: ProcessIo::Log(log.clone()),
+                ..fast_options()
+            },
+        );
+
+        let error = supervisor.launch_plan(&plan).unwrap_err();
+
+        assert!(matches!(
+            error,
+            SupervisorError::ProcessExited {
+                ref label,
+                log_path: Some(ref path),
+                ..
+            } if label == "qemu" && path == &log
+        ));
+        let state = state.borrow();
+        assert_eq!(state.children.len(), 4);
+        assert!(state.children[..3]
+            .iter()
+            .all(|child| child.borrow().killed));
+        assert!(!plan.run_dir.join("qemu.pid").exists());
+        assert!(!plan.auth_image.exists());
+    }
+
+    #[test]
+    fn wait_for_qemu_leaves_sidecars_for_drop_cleanup() {
+        let temp = TestDir::new("wait");
+        let plan = sample_plan(temp.path());
+        let spawner = FakeSpawner::new().with_socket_creation(true);
+        let state = spawner.state.clone();
         let mut supervisor = Supervisor::with_spawner(spawner, fast_options());
 
         let mut vm = supervisor.launch_plan(&plan).unwrap();
+        state.borrow().children[3].borrow_mut().exited = true;
+        assert!(!vm.is_running());
         let status = vm.wait_for_qemu().unwrap();
 
         assert_eq!(status, ProcessExit { code: Some(1) });
@@ -897,23 +966,78 @@ mod tests {
     }
 
     #[test]
-    fn stop_run_dir_terminates_recorded_processes_and_removes_pid_files() {
+    fn stop_run_dir_terminates_recorded_processes_and_removes_run_files() {
         let temp = TestDir::new("stop");
-        let mut child = Command::new("/bin/sh")
-            .arg("-lc")
-            .arg("sleep 60")
-            .spawn()
-            .unwrap();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        // The new command line shows up in /proc slightly after spawn returns.
+        let started = Instant::now();
+        while !pid_runs_program(child.id(), "sleep") {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
         fs::write(temp.path().join("qemu.pid"), format!("{}\n", child.id())).unwrap();
+        fs::write(auth::image_path(temp.path()), b"token").unwrap();
 
-        let report = stop_run_dir(temp.path(), Duration::ZERO).unwrap();
+        let report = stop_run_dir_with(temp.path(), Duration::from_secs(5), &|pid, program| {
+            assert_eq!(program, "qemu-system-x86_64");
+            pid_runs_program(pid, "sleep")
+        })
+        .unwrap();
 
         assert_eq!(report.terminated, vec!["qemu".to_string()]);
         assert!(report.stale.is_empty());
         assert!(!temp.path().join("qemu.pid").exists());
+        assert!(!auth::image_path(temp.path()).exists());
 
         let status = child.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn stop_run_dir_never_signals_a_reused_pid() {
+        let temp = TestDir::new("reused-pid");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = format!("{}\n", child.id());
+        fs::write(temp.path().join("qemu.pid"), &pid).unwrap();
+        fs::write(temp.path().join("virtiofsd-cache.pid"), "0\n").unwrap();
+        fs::write(temp.path().join("unrelated.pid"), &pid).unwrap();
+
+        let report = stop_run_dir(temp.path(), Duration::ZERO).unwrap();
+
+        assert!(report.terminated.is_empty());
+        assert_eq!(report.stale, ["qemu", "virtiofsd-cache"]);
+        assert!(!temp.path().join("qemu.pid").exists());
+        assert!(temp.path().join("unrelated.pid").exists());
+        assert!(child.try_wait().unwrap().is_none());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn cmdline_match_requires_the_program_itself() {
+        for (cmdline, program, expected) in [
+            (
+                "/usr/bin/qemu-system-x86_64\0-smp\0",
+                "qemu-system-x86_64",
+                true,
+            ),
+            ("vim\0qemu-system-x86_64\0", "qemu-system-x86_64", false),
+            ("unshare\0-r\0--\0/usr/lib/virtiofsd\0", "virtiofsd", true),
+            ("/usr/lib/virtiofsd\0--socket-path=/x\0", "virtiofsd", true),
+            ("", "virtiofsd", false),
+        ] {
+            assert_eq!(
+                cmdline_runs_program(cmdline.as_bytes(), program),
+                expected,
+                "{cmdline:?}"
+            );
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     fn sample_plan(root: &Path) -> LaunchPlan {
@@ -934,6 +1058,7 @@ mod tests {
         SupervisorOptions {
             socket_timeout: Duration::ZERO,
             poll_interval: Duration::ZERO,
+            qemu_settle_time: Duration::ZERO,
             qemu_io: ProcessIo::Inherit,
         }
     }

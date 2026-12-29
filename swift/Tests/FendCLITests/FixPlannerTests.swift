@@ -24,8 +24,7 @@ private func report(
 ) -> AuditReport {
     AuditReport(
         totalPackages: total ?? findings.count,
-        findings: findings,
-        decision: .approved
+        findings: findings
     )
 }
 

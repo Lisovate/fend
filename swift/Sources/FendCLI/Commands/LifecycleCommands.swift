@@ -34,6 +34,7 @@ struct Status: ParsableCommand {
                 return
             }
 
+            try requireDaemonProtocolVersion(in: response.payload)
             let status = try JSONDecoder().decode(DaemonStatusResponse.self, from: response.payload)
             if status.vms.isEmpty {
                 TerminalUI.info("no running VMs", stream: .stdout)
@@ -43,9 +44,11 @@ struct Status: ParsableCommand {
                     let name = URL(fileURLWithPath: vm.projectDir).lastPathComponent
                     let uptime = formatUptime(vm.uptimeSeconds)
                     let ports = vm.forwardedPorts.isEmpty ? "-" : vm.forwardedPorts.map(String.init).joined(separator: ",")
-                    return [name, vm.state, uptime, ports]
+                    return [name, vm.state, uptime, ports, vm.networkMode.rawValue, vm.isolated ? "yes" : "no"]
                 }
-                TerminalUI.table(headers: ["Project", "State", "Uptime", "Ports"], rows: rows)
+                TerminalUI.table(
+                    headers: ["Project", "State", "Uptime", "Ports", "Network", "Isolated"], rows: rows
+                )
             }
         } catch {
             TerminalUI.error(TerminalUI.describe(error))
@@ -57,7 +60,7 @@ struct Status: ParsableCommand {
 
 struct Stop: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Stop the VM for the current project"
+        abstract: "Stop all VMs for the current project"
     )
 
     func run() {
@@ -72,11 +75,7 @@ struct Stop: ParsableCommand {
         defer { Darwin.close(daemonFd) }
 
         do {
-            let request = DaemonStopRequest(projectDir: projectDir)
-            let payload = try JSONEncoder().encode(request)
-            try FramedMessage(type: .daemonStopVM, payload: payload).write(to: daemonFd)
-
-            let response = try FramedMessage.read(from: daemonFd)
+            let response = try requestStop(projectDir: projectDir, daemon: daemonFd)
             if response.type == .daemonError {
                 let err = try JSONDecoder().decode(DaemonErrorMsg.self, from: response.payload)
                 TerminalUI.error(err.message)
@@ -100,20 +99,36 @@ struct Clean: ParsableCommand {
         let projectDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let paths = FendPaths()
         let hash = FendPaths.projectHash(for: projectDir)
-        let projectStateDir = paths.stateDir.appendingPathComponent(hash)
 
         TerminalUI.step("cleaning project", detail: projectDir.lastPathComponent)
 
-        let fm = FileManager.default
-        if fm.fileExists(atPath: projectStateDir.path) {
+        // A running VM still uses the disks in the state directory.
+        let daemonFd = connectToDaemon(socketPath: paths.socketPath)
+        if daemonFd >= 0 {
+            defer { Darwin.close(daemonFd) }
             do {
-                try fm.removeItem(at: projectStateDir)
-                TerminalUI.success("removed per-project state", detail: hash)
+                // The daemon replies with an error if there was nothing to stop.
+                _ = try requestStop(projectDir: projectDir.path, daemon: daemonFd)
             } catch {
-                TerminalUI.error("failed to remove project state", detail: error.localizedDescription)
+                TerminalUI.error("failed to stop the project's VMs", detail: TerminalUI.describe(error))
+                return
             }
-        } else {
-            TerminalUI.info("no project state found")
+        }
+
+        remove(paths.projectStateDir(hash: hash), name: "project state")
+        remove(paths.npmCacheDir(hash: hash), name: "npm cache")
+    }
+
+    private func remove(_ directory: URL, name: String) {
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            TerminalUI.info("no \(name) found")
+            return
+        }
+        do {
+            try FileManager.default.removeItem(at: directory)
+            TerminalUI.success("removed \(name)", detail: directory.path)
+        } catch {
+            TerminalUI.error("failed to remove \(name)", detail: error.localizedDescription)
         }
     }
 }
@@ -127,8 +142,8 @@ struct Doctor: ParsableCommand {
 
     func run() {
         let paths = FendPaths()
-        let config = FendConfig.load(from: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
-        let report = DoctorChecks.evaluate(DoctorChecks.currentProbe(paths: paths, config: config))
+        let projectDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let report = DoctorChecks.evaluate(DoctorChecks.currentProbe(paths: paths, projectDir: projectDir))
 
         TerminalUI.section(report.title)
         TerminalUI.fields(report.fields)
@@ -202,6 +217,13 @@ struct DaemonStop: ParsableCommand {
 }
 
 // MARK: - Helpers
+
+/// Ask the daemon to stop every VM of a project. Returns its reply.
+private func requestStop(projectDir: String, daemon: Int32) throws -> FramedMessage {
+    let payload = try JSONEncoder().encode(DaemonStopRequest(projectDir: projectDir))
+    try FramedMessage(type: .daemonStopVM, payload: payload).write(to: daemon)
+    return try FramedMessage.read(from: daemon)
+}
 
 private func formatUptime(_ seconds: Int) -> String {
     if seconds < 60 { return "\(seconds)s" }

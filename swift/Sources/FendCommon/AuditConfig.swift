@@ -55,4 +55,9 @@ public enum AuditLevel: String {
         guard let raw = raw?.lowercased() else { return nil }
         return AuditLevel(rawValue: raw)
     }
+
+    static func stricter(_ lhs: AuditLevel, _ rhs: AuditLevel) -> AuditLevel {
+        let strictestFirst: [AuditLevel] = [.strict, .warn, .off]
+        return strictestFirst.first { $0 == lhs || $0 == rhs } ?? .strict
+    }
 }

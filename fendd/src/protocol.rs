@@ -22,6 +22,7 @@ pub enum MessageType {
     InputData = 7,
     WindowSize = 8,
     NetworkEvent = 9,
+    Auth = 15,
 }
 
 impl MessageType {
@@ -36,12 +37,20 @@ impl MessageType {
             7 => Some(Self::InputData),
             8 => Some(Self::WindowSize),
             9 => Some(Self::NetworkEvent),
+            15 => Some(Self::Auth),
             _ => None,
         }
     }
 }
 
 // ── Host → Guest ────────────────────────────────────────────────────
+
+/// First message on every framed connection. Deliberately not `Debug`, so the
+/// token can't be logged by accident.
+#[derive(Deserialize)]
+pub struct AuthMsg {
+    pub token: String,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ExecuteCommand {
@@ -116,6 +125,14 @@ pub const VSOCK_PORT_NETWORK_EVENTS: u32 = 1027;
 // Frame: [type: 1 byte][length: 4 bytes big-endian][payload: N bytes]
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<(MessageType, Vec<u8>)> {
+    read_frame_limited(r, MAX_PAYLOAD)
+}
+
+/// Read a frame, rejecting payloads over `max_payload` before allocating.
+pub fn read_frame_limited(
+    r: &mut impl Read,
+    max_payload: usize,
+) -> io::Result<(MessageType, Vec<u8>)> {
     let mut header = [0u8; 5];
     r.read_exact(&mut header)?;
 
@@ -123,7 +140,7 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<(MessageType, Vec<u8>)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown message type"))?;
 
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_PAYLOAD {
+    if len > max_payload {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "payload too large",
@@ -291,12 +308,15 @@ mod tests {
         assert_eq!(MessageType::from_u8(7), Some(MessageType::InputData));
         assert_eq!(MessageType::from_u8(8), Some(MessageType::WindowSize));
         assert_eq!(MessageType::from_u8(9), Some(MessageType::NetworkEvent));
+        assert_eq!(MessageType::from_u8(15), Some(MessageType::Auth));
     }
 
     #[test]
     fn test_message_type_from_u8_invalid() {
         assert_eq!(MessageType::from_u8(0), None);
         assert_eq!(MessageType::from_u8(10), None);
+        assert_eq!(MessageType::from_u8(14), None);
+        assert_eq!(MessageType::from_u8(16), None);
         assert_eq!(MessageType::from_u8(255), None);
     }
 
@@ -314,7 +334,7 @@ mod tests {
 
     #[test]
     fn test_frame_roundtrip_all_types() {
-        for type_val in [1u8, 2, 3, 4, 5, 6, 7, 8, 9] {
+        for type_val in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 15] {
             let msg_type = MessageType::from_u8(type_val).unwrap();
             let payload = b"test payload";
 

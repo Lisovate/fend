@@ -55,7 +55,7 @@ public struct AuditSummary: Codable {
     public var totalPackages: Int
     public var findings: Int
     public var bySeverity: [String: Int]
-    public var decision: String // "clean" | "approved" | "blocked" | "denied" | "skipped"
+    public var decision: String // "clean" | "approved" | "blocked" | "denied" | "skipped" | "failed"
 
     public init(totalPackages: Int, findings: Int, bySeverity: [String: Int], decision: String) {
         self.totalPackages = totalPackages

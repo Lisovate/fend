@@ -1,29 +1,66 @@
+use crate::auth;
 use crate::protocol::base64_decode;
 use std::ffi::CString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
 
-/// Initialize the guest environment (PID 1 duties).
-pub fn initialize() {
+const DEFAULT_WORKSPACE: &str = "/workspace";
+
+/// Guest directories the workspace must never be mounted over or inside of.
+const PROTECTED_PATHS: &[&str] = &[
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    "/root",
+    "/opt",
+    "/home/user/.npm",
+];
+
+/// Initialize the guest environment (PID 1 duties). An error means a security
+/// precondition failed and the VM must not accept work.
+pub fn initialize() -> io::Result<()> {
     init_filesystems();
     set_hostname("fend");
     set_clock_from_cmdline();
     load_modules();
-    mount_virtiofs();
+    auth::initialize()?;
+    mount_virtiofs()?;
     setup_networking();
     setup_environment();
+    Ok(())
+}
+
+/// Stop after a fatal error: power off the VM, or just exit if not PID 1.
+pub fn halt() -> ! {
+    if std::process::id() == 1 {
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_POWER_OFF);
+        }
+        eprintln!("fendd: power off failed: {}", io::Error::last_os_error());
+    }
+    std::process::exit(1)
 }
 
 fn init_filesystems() {
-    mount("proc", "/proc", "proc");
-    mount("sysfs", "/sys", "sysfs");
-    mount("devtmpfs", "/dev", "devtmpfs");
+    mount("proc", "/proc", "proc", 0);
+    mount("sysfs", "/sys", "sysfs", 0);
+    mount("devtmpfs", "/dev", "devtmpfs", 0);
 
     std::fs::create_dir_all("/dev/pts").ok();
-    mount("devpts", "/dev/pts", "devpts");
+    mount("devpts", "/dev/pts", "devpts", 0);
 
     std::fs::create_dir_all("/tmp").ok();
 }
 
-fn mount(source: &str, target: &str, fstype: &str) {
+fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong) {
     let src = CString::new(source).unwrap();
     let tgt = CString::new(target).unwrap();
     let fst = CString::new(fstype).unwrap();
@@ -33,7 +70,7 @@ fn mount(source: &str, target: &str, fstype: &str) {
             src.as_ptr(),
             tgt.as_ptr(),
             fst.as_ptr(),
-            0,
+            flags,
             std::ptr::null(),
         )
     };
@@ -130,6 +167,35 @@ fn read_cwd_from_cmdline() -> Option<String> {
     None
 }
 
+/// Mount point for the project, falling back when the requested one is unsafe.
+fn resolve_workspace(requested: Option<String>) -> String {
+    match requested {
+        Some(path) if is_safe_workspace(&path) => path,
+        Some(path) => {
+            eprintln!(
+                "fendd: unsafe workspace path {:?}, using {}",
+                path, DEFAULT_WORKSPACE
+            );
+            DEFAULT_WORKSPACE.to_string()
+        }
+        None => DEFAULT_WORKSPACE.to_string(),
+    }
+}
+
+fn is_safe_workspace(path: &str) -> bool {
+    // Comparing by component also covers spellings like "//etc" and "/./etc".
+    let candidate = Path::new(path);
+    candidate.is_absolute()
+        && !path.contains('\0')
+        && candidate != Path::new("/")
+        && !candidate
+            .components()
+            .any(|component| component == Component::ParentDir)
+        && !PROTECTED_PATHS
+            .iter()
+            .any(|protected| candidate.starts_with(protected))
+}
+
 fn set_hostname(name: &str) {
     unsafe {
         libc::sethostname(name.as_ptr() as *const _, name.len());
@@ -211,75 +277,88 @@ fn load_module(path: &str, name: &str) {
     }
 }
 
-fn mount_virtiofs() {
-    let workspace = read_cwd_from_cmdline().unwrap_or_else(|| "/workspace".to_string());
+fn mount_virtiofs() -> io::Result<()> {
+    let workspace = resolve_workspace(read_cwd_from_cmdline());
     std::fs::create_dir_all(&workspace).ok();
-    mount("workspace", &workspace, "virtiofs");
+    mount("workspace", &workspace, "virtiofs", 0);
     eprintln!("fendd: workspace at {}", workspace);
 
-    // Make the project's .git/ read-only inside the sandbox so malicious code
-    // running during `npm install` / `npm run dev` can't silently rewrite
-    // commits or push a backdoor via the user's existing git credentials.
-    let git_dir = format!("{}/.git", workspace);
-    if std::path::Path::new(&git_dir).exists() {
-        bind_mount_readonly(&git_dir);
+    // Make the project's .git and .fend.toml read-only inside the sandbox so
+    // malicious code can't rewrite git history/hooks or loosen .fend.toml
+    // sandbox policy (e.g. flipping network mode from off to on) for future runs.
+    for protected in [".git", ".fend.toml"] {
+        let protected_path = Path::new(&workspace).join(protected);
+        if needs_readonly_protection(&protected_path)? {
+            bind_mount_readonly(&protected_path)?;
+        }
     }
 
     std::fs::create_dir_all("/home/user/.npm").ok();
-    mount("cache", "/home/user/.npm", "virtiofs");
+    mount("cache", "/home/user/.npm", "virtiofs", 0);
 
     std::fs::create_dir_all("/opt/tools").ok();
-    mount("tools", "/opt/tools", "virtiofs");
+    mount("tools", "/opt/tools", "virtiofs", libc::MS_RDONLY);
+    Ok(())
+}
+
+/// Whether a protected workspace entry (.git or .fend.toml) exists and can be
+/// bind-mounted read-only. A symlink is an error: the bind mount would cover
+/// its target and leave the link itself replaceable.
+fn needs_readonly_protection(path: &Path) -> io::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(with_path("inspect", path, error)),
+    };
+    if metadata.is_dir() || metadata.is_file() {
+        return Ok(true);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} must be a directory or regular file", path.display()),
+    ))
 }
 
 /// Bind-mount a path over itself read-only. Requires two mount() calls on Linux:
 /// first MS_BIND, then MS_REMOUNT|MS_BIND|MS_RDONLY.
-fn bind_mount_readonly(path: &str) {
-    // Linux mount flag constants (from linux/mount.h).
-    const MS_RDONLY: u64 = 1;
-    const MS_REMOUNT: u64 = 32;
-    const MS_BIND: u64 = 4096;
+fn bind_mount_readonly(path: &Path) -> io::Result<()> {
+    let target = CString::new(path.as_os_str().as_bytes())?;
 
-    let src = CString::new(path).unwrap();
-    let tgt = src.clone();
-    let none = CString::new("none").unwrap();
-
-    let r1 = unsafe {
+    let bound = unsafe {
         libc::mount(
-            src.as_ptr(),
-            tgt.as_ptr(),
-            none.as_ptr(),
-            MS_BIND,
+            target.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
             std::ptr::null(),
         )
     };
-    if r1 != 0 {
-        eprintln!(
-            "fendd: bind-mount {} failed: {}",
-            path,
-            std::io::Error::last_os_error()
-        );
-        return;
+    if bound != 0 {
+        return Err(with_path("bind-mount", path, io::Error::last_os_error()));
     }
 
-    let r2 = unsafe {
+    let remounted = unsafe {
         libc::mount(
             std::ptr::null(),
-            tgt.as_ptr(),
+            target.as_ptr(),
             std::ptr::null(),
-            MS_REMOUNT | MS_BIND | MS_RDONLY,
+            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
             std::ptr::null(),
         )
     };
-    if r2 != 0 {
-        eprintln!(
-            "fendd: remount-ro {} failed: {}",
-            path,
-            std::io::Error::last_os_error()
-        );
-    } else {
-        eprintln!("fendd: {} mounted read-only", path);
+    if remounted != 0 {
+        return Err(with_path("remount-ro", path, io::Error::last_os_error()));
     }
+
+    eprintln!("fendd: {} mounted read-only", path.display());
+    Ok(())
+}
+
+fn with_path(action: &str, path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{} {}: {}", action, path.display(), error),
+    )
 }
 
 fn setup_networking() {
@@ -391,7 +470,7 @@ fn setup_environment() {
     }
     std::fs::create_dir_all("/home/user/.cache").ok();
 
-    chown_recursive("/home/user", 1000, 1000);
+    chown_recursive(Path::new("/home/user"), 1000, 1000);
 
     let tools_path = build_tools_path();
     std::env::set_var("PATH", &tools_path);
@@ -408,7 +487,7 @@ fn setup_environment() {
             "--install-directory",
             "/usr/local/bin",
         ]);
-        chown_recursive("/home/user", 1000, 1000);
+        chown_recursive(Path::new("/home/user"), 1000, 1000);
     }
 }
 
@@ -482,25 +561,28 @@ fn find_tool_bin(name: &str) -> Option<String> {
     None
 }
 
-fn chown_recursive(path: &str, uid: u32, gid: u32) {
-    let c_path = match CString::new(path) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    unsafe {
-        libc::chown(c_path.as_ptr(), uid, gid);
-    }
+/// Best-effort recursive chown that never follows symlinks. The npm cache in
+/// this tree persists across runs, so earlier workloads control its contents.
+fn chown_recursive(path: &Path, uid: u32, gid: u32) {
+    walk_no_symlinks(path, &mut |entry| {
+        if let Ok(c_path) = CString::new(entry.as_os_str().as_bytes()) {
+            unsafe {
+                libc::lchown(c_path.as_ptr(), uid, gid);
+            }
+        }
+    });
+}
 
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let ps = p.to_string_lossy().to_string();
-            if p.is_dir() {
-                chown_recursive(&ps, uid, gid);
-            } else if let Ok(cp) = CString::new(ps.as_str()) {
-                unsafe {
-                    libc::chown(cp.as_ptr(), uid, gid);
-                }
+fn walk_no_symlinks(path: &Path, visit: &mut impl FnMut(&Path)) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    visit(path);
+
+    if metadata.file_type().is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                walk_no_symlinks(&entry.path(), visit);
             }
         }
     }
@@ -515,19 +597,6 @@ fn run_quiet(args: &[&str]) {
             .status()
             .ok();
     }
-}
-
-/// Fallback: exec shell if vsock fails.
-pub fn exec_shell() {
-    use std::os::unix::process::CommandExt;
-    eprintln!("fendd: falling back to shell");
-    let shell = if std::path::Path::new("/bin/bash").exists() {
-        "/bin/bash"
-    } else {
-        "/bin/sh"
-    };
-    let err = std::process::Command::new(shell).exec();
-    eprintln!("fendd: exec shell failed: {}", err);
 }
 
 #[cfg(test)]
@@ -579,5 +648,96 @@ devtmpfs /dev devtmpfs rw,nosuid,size=1234k,nr_inodes=1,mode=755,inode64 0 0\n";
             select_primary_network_interface(names.iter().copied()),
             None
         );
+    }
+
+    #[test]
+    fn rejects_unsafe_workspace_paths() {
+        assert_eq!(resolve_workspace(None), "/workspace");
+        assert_eq!(
+            resolve_workspace(Some("/workspace/app".into())),
+            "/workspace/app"
+        );
+        assert_eq!(
+            resolve_workspace(Some("/Users/dev/project".into())),
+            "/Users/dev/project"
+        );
+
+        for bad in [
+            "",
+            "relative/path",
+            "/",
+            "/etc",
+            "/etc/passwd",
+            "//etc",
+            "/./tmp/foo",
+            "/workspace/../etc",
+            "/home/user/.npm/cache",
+            "/opt/tools",
+            "/usr/bin",
+        ] {
+            assert_eq!(
+                resolve_workspace(Some(bad.into())),
+                "/workspace",
+                "expected {bad:?} to fall back to /workspace"
+            );
+        }
+    }
+
+    #[test]
+    fn needs_readonly_protection_accepts_dir_and_file_but_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("fendd-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(!needs_readonly_protection(&base.join("missing/.git")).unwrap());
+
+        let dir_git = base.join("repo/.git");
+        std::fs::create_dir_all(&dir_git).unwrap();
+        assert!(needs_readonly_protection(&dir_git).unwrap());
+
+        let wt_git = base.join("worktree/.git");
+        std::fs::create_dir_all(wt_git.parent().unwrap()).unwrap();
+        std::fs::write(&wt_git, "gitdir: /somewhere\n").unwrap();
+        assert!(needs_readonly_protection(&wt_git).unwrap());
+
+        let fend_toml = base.join("repo/.fend.toml");
+        std::fs::write(&fend_toml, "[network]\nmode = \"off\"\n").unwrap();
+        assert!(needs_readonly_protection(&fend_toml).unwrap());
+
+        let link_git = base.join("sym/.git");
+        std::fs::create_dir_all(link_git.parent().unwrap()).unwrap();
+        symlink(&dir_git, &link_git).unwrap();
+        assert!(needs_readonly_protection(&link_git).is_err());
+
+        let link_toml = base.join("sym/.fend.toml");
+        symlink(&fend_toml, &link_toml).unwrap();
+        assert!(needs_readonly_protection(&link_toml).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn walk_no_symlinks_does_not_traverse_symlinked_directories() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("fendd-chown-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("home");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "do not touch").unwrap();
+        let link = root.join("escape");
+        symlink(&outside, &link).unwrap();
+
+        let mut visited = Vec::new();
+        walk_no_symlinks(&root, &mut |p| visited.push(p.to_path_buf()));
+
+        assert!(visited.contains(&root));
+        assert!(visited.contains(&link));
+        assert!(!visited.contains(&secret));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

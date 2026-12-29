@@ -1,122 +1,63 @@
 import Foundation
 import FendCommon
 
-enum AuditEngineError: Error, LocalizedError {
-    case noLockfile(String)
-    case lockfileUnsupported(String)
-    case networkUnavailable(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .noLockfile(let msg): return msg
-        case .lockfileUnsupported(let msg): return msg
-        case .networkUnavailable(let msg): return msg
-        }
-    }
-}
-
 enum AuditEngine {
-    /// Run an audit for the given project. Applies policy and (when needed)
-    /// prompts the user to approve findings. Returns a report the caller
-    /// uses to pick a command (two-phase with rebuild vs skip).
-    static func run(
-        projectDir: URL,
-        policy: AuditConfig,
-        paths: FendPaths
-    ) async throws -> AuditReport {
-        if policy.level == .off {
-            return AuditReport(totalPackages: 0, findings: [], decision: .skipped)
+    /// Look up advisories for `packages`. Throws unless every package could be
+    /// checked, so a returned report without findings really means clean.
+    static func scan(_ packages: [LockedPackage], paths: FendPaths) async throws -> AuditReport {
+        guard !packages.isEmpty else {
+            return AuditReport(totalPackages: 0, findings: [])
         }
 
-        let packages: [LockedPackage]
-        do {
-            (packages, _) = try NPMLockfile.load(from: projectDir)
-        } catch LockfileError.notFound {
-            TerminalUI.warning("audit skipped", detail: "no package-lock.json")
-            TerminalUI.hint("run `npm install --package-lock-only` first to enable auditing")
-            return AuditReport(totalPackages: 0, findings: [], decision: .skipped)
-        } catch LockfileError.unsupportedFormat(let m) {
-            TerminalUI.warning("audit skipped", detail: m)
-            return AuditReport(totalPackages: 0, findings: [], decision: .skipped)
-        }
-
-        if packages.isEmpty {
-            return AuditReport(totalPackages: 0, findings: [], decision: .clean)
-        }
-
-        // Always run the batch query — it's one HTTP round trip regardless of
-        // tree size, so it picks up newly-published advisories without a
-        // --update-db dance. Detail fetches are cached per advisory ID.
-        let cache = AuditCache(paths: paths)
-        let results: [AdvisoryResult]
+        // Always run the batch query — it's cheap regardless of tree size, so
+        // it picks up newly-published advisories without a --update-db dance.
+        // Detail fetches are cached per advisory ID.
         TerminalUI.step("auditing dependencies", detail: "\(packages.count) packages via OSV.dev")
         let started = Date()
-        do {
-            results = try await OSVClient.query(packages: packages, cache: cache)
-        } catch {
-            TerminalUI.warning("audit unavailable", detail: TerminalUI.describe(error))
-            TerminalUI.hint("continuing because audit policy is \(policy.level.rawValue)")
-            if policy.level == .strict {
-                throw AuditEngineError.networkUnavailable("audit required but OSV unreachable: \(error)")
-            }
-            return AuditReport(totalPackages: packages.count, findings: [], decision: .skipped)
-        }
-        let elapsed = Date().timeIntervalSince(started)
+        let results = try await OSVClient.query(packages: packages, cache: AuditCache(paths: paths))
 
-        let findings: [(LockedPackage, [Advisory])] = results.compactMap { r in
-            guard !r.advisories.isEmpty else { return nil }
-            return (LockedPackage(name: r.package, version: r.version), r.advisories)
+        let findings: [(LockedPackage, [Advisory])] = results.compactMap { result in
+            guard !result.advisories.isEmpty else { return nil }
+            return (LockedPackage(name: result.package, version: result.version), result.advisories)
         }
-
-        if findings.isEmpty {
-            return AuditReport(
-                totalPackages: packages.count,
-                findings: [],
-                decision: .clean,
-                elapsedSeconds: elapsed
-            )
-        }
-
-        let decision = pickDecision(findings: findings, policy: policy)
         return AuditReport(
             totalPackages: packages.count,
             findings: findings,
-            decision: decision,
-            elapsedSeconds: elapsed
+            elapsedSeconds: Date().timeIntervalSince(started)
         )
     }
 
-    private static func pickDecision(
-        findings: [(LockedPackage, [Advisory])],
-        policy: AuditConfig
+    /// Decide whether install scripts may run. `confirm` asks the user and is
+    /// only called when the policy requires it.
+    static func decide(
+        _ report: AuditReport,
+        policy: AuditConfig,
+        inCI: Bool,
+        confirm: () -> Bool
     ) -> AuditDecision {
-        if policy.level == .warn {
-            return .approved
-        }
-        let worstInFindings = AuditReport(
-            totalPackages: 0, findings: findings, decision: .approved
-        ).worstSeverity
-        if policy.block.contains(worstInFindings) {
+        guard !report.findings.isEmpty else { return .clean }
+        guard policy.level == .strict else { return .approved }
+
+        let severities = Set(report.bySeverity.keys)
+        if !severities.isDisjoint(with: policy.block) {
             return .blocked
         }
-        return .approved
+        // Many advisories only have a CVSS vector, which we can't rate. They
+        // could be critical, so only the user can approve them.
+        let isRated = severities.isSubset(of: ["malware", "critical", "high", "medium", "low"])
+        if isRated, severities.isDisjoint(with: policy.prompt) || (inCI && policy.autoApproveInCI) {
+            return .approved
+        }
+        return confirm() ? .approved : .denied
     }
 
     /// Produce an AuditSummary (for the jsonl log) from a full report.
-    static func summary(for report: AuditReport) -> AuditSummary {
+    static func summary(for report: AuditReport, decision: AuditDecision) -> AuditSummary {
         AuditSummary(
             totalPackages: report.totalPackages,
             findings: report.findings.count,
             bySeverity: report.bySeverity,
-            decision: {
-                switch report.decision {
-                case .clean: return "clean"
-                case .approved: return "approved"
-                case .blocked: return "blocked"
-                case .denied: return "denied"
-                case .skipped: return "skipped"
-                }
-            }()
+            decision: decision.rawValue
         )
     }
 }

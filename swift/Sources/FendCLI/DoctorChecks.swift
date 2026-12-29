@@ -19,6 +19,11 @@ struct DoctorProbe: Equatable {
     var rootfsExists: Bool
     var dockerAvailable: Bool
     var configSummary: String
+    /// Set if the project config or the host policy can't be loaded, which
+    /// prevents every sandboxed command from running.
+    var configError: String?
+    /// Host policy files in effect.
+    var policyFiles: [URL] = []
 }
 
 struct DoctorReport {
@@ -28,10 +33,23 @@ struct DoctorReport {
 }
 
 enum DoctorChecks {
-    static func currentProbe(paths: FendPaths, config: FendConfig) -> DoctorProbe {
+    static func currentProbe(
+        paths: FendPaths,
+        projectDir: URL,
+        policyFiles: [URL] = HostPolicy.defaultFiles
+    ) -> DoctorProbe {
         let runtimeDir = paths.runtimeDir
         let rootfsPath = paths.rootfsImagePath
         let fm = FileManager.default
+
+        let configSummary: String
+        var configError: String?
+        do {
+            configSummary = summary(of: try FendConfig.load(from: projectDir, policyFiles: policyFiles))
+        } catch {
+            configSummary = "invalid"
+            configError = TerminalUI.describe(error)
+        }
 
         return DoctorProbe(
             platform: currentPlatform(),
@@ -45,8 +63,21 @@ enum DoctorChecks {
             initrdExists: fm.fileExists(atPath: runtimeDir.appendingPathComponent("initrd").path),
             rootfsExists: fm.fileExists(atPath: rootfsPath.path),
             dockerAvailable: processSucceeds("docker", arguments: ["info"]),
-            configSummary: "node=\(config.runtime.node ?? "auto") bun=\(config.runtime.bun ?? "auto") cpus=\(config.vm.cpus) mem=\(config.vm.memoryMB)MB"
+            configSummary: configSummary,
+            configError: configError,
+            policyFiles: policyFiles.filter { fm.fileExists(atPath: $0.path) }
         )
+    }
+
+    private static func summary(of config: FendConfig) -> String {
+        [
+            "node=\(config.runtime.node ?? "auto")",
+            "bun=\(config.runtime.bun ?? "auto")",
+            "cpus=\(config.vm.cpus)",
+            "mem=\(config.vm.memoryMB)MB",
+            "network=\(config.network.mode.rawValue)",
+            "audit=\(config.audit.level.rawValue)",
+        ].joined(separator: " ")
     }
 
     static func evaluate(_ probe: DoctorProbe) -> DoctorReport {
@@ -70,6 +101,11 @@ enum DoctorChecks {
             issues.append("Docker is required to build rootfs.img. Install Docker Desktop for Mac.")
         }
 
+        if let configError = probe.configError {
+            issues.append(configError)
+        }
+        let policy = probe.policyFiles.map(\.path).joined(separator: ", ")
+
         return DoctorReport(
             title: "fend doctor",
             fields: [
@@ -80,6 +116,7 @@ enum DoctorChecks {
                 ("rootfs", artifactValue(probe.rootfsPath, exists: probe.rootfsExists)),
                 ("docker", probe.dockerAvailable ? "available" : "missing"),
                 ("config", probe.configSummary),
+                ("host policy", policy.isEmpty ? "none" : policy),
             ],
             issues: issues
         )

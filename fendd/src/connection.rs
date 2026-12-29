@@ -1,64 +1,63 @@
-use crate::process;
+use crate::auth;
+use crate::process::{self, RunningCommand};
 use crate::protocol::*;
 use crate::vsock::VsockStream;
-use std::io::{BufReader, Write};
+use std::io::{self, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 
-/// Handle a single vsock connection from the host.
-pub fn handle(conn: VsockStream) {
-    let writer = Arc::new(Mutex::new(match conn.try_clone() {
-        Ok(c) => c,
+/// Handle a single command connection from the host.
+pub fn handle(mut conn: VsockStream) {
+    let cmd = match handshake(&mut conn) {
+        Ok(cmd) => cmd,
         Err(e) => {
-            eprintln!("fendd: clone error: {}", e);
-            return;
-        }
-    }));
-
-    if write_frame(&mut *writer.lock().unwrap(), MessageType::Ready, b"{}").is_err() {
-        return;
-    }
-
-    let mut reader = BufReader::new(conn);
-
-    let (msg_type, payload) = match read_frame(&mut reader) {
-        Ok(frame) => frame,
-        Err(_) => {
-            eprintln!("fendd: connection closed before command");
+            eprintln!("fendd: command handshake failed: {}", e);
             return;
         }
     };
 
-    if msg_type != MessageType::ExecuteCommand {
-        eprintln!("fendd: expected ExecuteCommand, got {:?}", msg_type);
-        return;
-    }
-
-    let cmd = match serde_json::from_slice::<ExecuteCommand>(&payload) {
-        Ok(cmd) => cmd,
+    let writer = match conn.try_clone() {
+        Ok(writer) => Arc::new(Mutex::new(writer)),
         Err(e) => {
-            eprintln!("fendd: bad ExecuteCommand: {}", e);
+            eprintln!("fendd: clone error: {}", e);
             return;
         }
     };
 
     eprintln!("fendd: exec {} {:?} (tty={})", cmd.cmd, cmd.args, cmd.tty);
 
-    let result = if cmd.tty {
-        process::spawn_pty(&writer, &cmd)
-    } else {
-        process::spawn(&writer, &cmd)
+    let Some(mut running) = process::spawn(&writer, &cmd) else {
+        return;
     };
 
-    let (pid, waiter, mut child_stdin, master_fd) = match result {
-        Ok(process::SpawnResult::Piped { pid, stdin, waiter }) => (pid, waiter, stdin, None),
-        Ok(process::SpawnResult::Pty {
-            pid,
-            master_fd,
-            waiter,
-        }) => (pid, waiter, None, Some(master_fd)),
-        Err(()) => return,
-    };
-    let command_id = cmd.id;
+    relay_host_messages(conn, cmd.id, &mut running);
+
+    // The host is gone. Don't leave an unsupervised command behind.
+    running.child.terminate();
+    running.finish();
+}
+
+/// Authenticate the host, announce readiness, and read the command to run.
+fn handshake(conn: &mut VsockStream) -> io::Result<ExecuteCommand> {
+    conn.set_read_timeout(Some(auth::HANDSHAKE_TIMEOUT))?;
+    auth::verify_framed_auth(conn)?;
+    write_frame(conn, MessageType::Ready, b"{}")?;
+
+    let (msg_type, payload) = read_frame(conn)?;
+    if msg_type != MessageType::ExecuteCommand {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected ExecuteCommand, got {msg_type:?}"),
+        ));
+    }
+    let cmd = serde_json::from_slice(&payload)?;
+    conn.set_read_timeout(None)?;
+    Ok(cmd)
+}
+
+/// Apply input, signals and window changes until the host disconnects.
+fn relay_host_messages(conn: VsockStream, command_id: u64, running: &mut RunningCommand) {
+    let mut reader = BufReader::new(conn);
 
     while let Ok((msg_type, payload)) = read_frame(&mut reader) {
         match msg_type {
@@ -69,15 +68,12 @@ pub fn handle(conn: VsockStream) {
                         continue;
                     }
                     if input.data.is_empty() {
-                        child_stdin.take();
+                        running.stdin.take();
                     } else if let Some(bytes) = base64_decode(&input.data) {
-                        if let Some(fd) = master_fd {
-                            unsafe {
-                                libc::write(fd, bytes.as_ptr() as *const _, bytes.len());
-                            }
-                        } else if let Some(ref mut stdin) = child_stdin {
+                        if let Some(ref mut terminal) = running.terminal {
+                            let _ = terminal.write_all(&bytes);
+                        } else if let Some(ref mut stdin) = running.stdin {
                             let _ = stdin.write_all(&bytes);
-                            let _ = stdin.flush();
                         }
                     }
                 }
@@ -88,14 +84,16 @@ pub fn handle(conn: VsockStream) {
                         eprintln!("fendd: ignoring signal for stale command id {}", sig.id);
                         continue;
                     }
-                    eprintln!("fendd: forwarding signal {} to pid {}", sig.signal, pid);
-                    unsafe {
-                        libc::kill(pid as i32, sig.signal);
-                    }
+                    eprintln!(
+                        "fendd: forwarding signal {} to process group {}",
+                        sig.signal,
+                        running.child.pid()
+                    );
+                    running.child.signal_group(sig.signal);
                 }
             }
             MessageType::WindowSize => {
-                if let Some(fd) = master_fd {
+                if let Some(ref terminal) = running.terminal {
                     if let Ok(ws) = serde_json::from_slice::<WindowSizeMsg>(&payload) {
                         if ws.id != command_id {
                             eprintln!("fendd: ignoring window size for stale command id {}", ws.id);
@@ -108,7 +106,7 @@ pub fn handle(conn: VsockStream) {
                             ws_ypixel: 0,
                         };
                         unsafe {
-                            libc::ioctl(fd, libc::TIOCSWINSZ, &winsize);
+                            libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
                         }
                     }
                 }
@@ -121,13 +119,4 @@ pub fn handle(conn: VsockStream) {
             }
         }
     }
-
-    drop(child_stdin);
-    if let Some(fd) = master_fd {
-        unsafe {
-            libc::close(fd);
-        }
-    }
-
-    waiter.join().ok();
 }

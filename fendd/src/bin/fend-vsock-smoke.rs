@@ -25,6 +25,7 @@ mod linux {
     const MESSAGE_OUTPUT_DATA: u8 = 3;
     const MESSAGE_EXIT_STATUS: u8 = 4;
     const MESSAGE_READY: u8 = 6;
+    const MESSAGE_AUTH: u8 = 15;
     const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
     #[repr(C)]
@@ -42,8 +43,14 @@ mod linux {
         cid: u32,
         port: u32,
         cwd: String,
+        auth_token: Option<String>,
         env: BTreeMap<String, String>,
         command: Vec<String>,
+    }
+
+    #[derive(Serialize)]
+    struct AuthMsg {
+        token: String,
     }
 
     #[derive(Serialize)]
@@ -70,6 +77,11 @@ mod linux {
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let options = parse_args()?;
         let mut stream = connect(options.cid, options.port)?;
+
+        if let Some(token) = options.auth_token {
+            let payload = serde_json::to_vec(&AuthMsg { token })?;
+            write_frame(&mut stream, MESSAGE_AUTH, &payload)?;
+        }
 
         let ready = read_frame(&mut stream)?;
         if ready.kind != MESSAGE_READY {
@@ -118,6 +130,9 @@ mod linux {
             .unwrap_or(42);
         let mut port = VMADDR_PORT_FENDD;
         let mut cwd = "/workspace".to_string();
+        let mut auth_token = std::env::var("FEND_AUTH_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty());
         let mut env = BTreeMap::new();
         let mut command = Vec::new();
 
@@ -134,6 +149,9 @@ mod linux {
                 }
                 "--cwd" => {
                     cwd = args.next().ok_or("--cwd requires a value")?;
+                }
+                "--auth-token" => {
+                    auth_token = Some(args.next().ok_or("--auth-token requires a value")?);
                 }
                 "--env" => {
                     let value = args.next().ok_or("--env requires KEY=VALUE")?;
@@ -168,6 +186,7 @@ mod linux {
             cid,
             port,
             cwd,
+            auth_token,
             env,
             command,
         })
@@ -175,7 +194,7 @@ mod linux {
 
     fn print_usage() {
         eprintln!(
-            "usage: fend-vsock-smoke [--cid N] [--port N] [--cwd PATH] [--env KEY=VALUE] -- command [args...]"
+            "usage: fend-vsock-smoke [--cid N] [--port N] [--cwd PATH] [--auth-token HEX] [--env KEY=VALUE] -- command [args...]"
         );
     }
 

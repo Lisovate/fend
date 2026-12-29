@@ -20,13 +20,15 @@ struct Init: ParsableCommand {
         }
 
         let kind = ProjectKind.detect(in: cwd)
-        let content = template(for: kind)
+        let content = Self.template(for: kind)
 
         try content.write(to: target, atomically: true, encoding: .utf8)
         TerminalUI.success("wrote .fend.toml", detail: kind.label)
     }
 
-    private func template(for kind: ProjectKind) -> String {
+    /// Settings that the host policy may restrict are commented out, so the
+    /// generated file never asks for more than the policy allows.
+    static func template(for kind: ProjectKind) -> String {
         var lines = [
             "# fend configuration. See https://fend.sh/docs/config for full options.",
             "#",
@@ -38,9 +40,6 @@ struct Init: ParsableCommand {
         if let node = kind.nodeVersion {
             lines.append("node = \"\(node)\"")
         }
-        if let bun = kind.bunVersion {
-            lines.append("bun = \"\(bun)\"")
-        }
 
         lines.append(contentsOf: [
             "",
@@ -48,21 +47,23 @@ struct Init: ParsableCommand {
             "# cpus = 2           # uncomment to override (default: 2)",
             "# memory = \"2GB\"     # uncomment to override (default: 2GB)",
             "",
+            "# [network] and [audit] can only tighten the host policy, which is read from",
+            "# /etc/fend/policy.toml and ~/.config/fend/policy.toml.",
             "[network]",
-            "mode = \"on\"                    # on | off",
+            "# mode = \"off\"                 # uncomment to block network access (on | off)",
             "",
             "[watch]",
-            "mode = \"auto\"                  # auto | native | polling | mirror",
+            "mode = \"auto\"                  # auto | native | polling",
             "# poll_interval_ms = 500         # used when polling is active",
             "",
             "[audit]",
-            "# Audit every install against OSV.dev before running lifecycle scripts.",
+            "# Audit every install against OSV.dev before running its lifecycle scripts.",
             "level = \"strict\"               # strict | warn | off",
-            "rebuild = true                  # run `npm rebuild` after a clean/approved audit",
+            "# rebuild = false              # uncomment to never run lifecycle scripts",
             "auto_approve_in_ci = false      # skip prompts when $CI is set",
-            "block = [\"malware\", \"critical\"]  # severities that halt the install",
+            "block = [\"malware\", \"critical\"]  # severities that keep lifecycle scripts from running",
             "prompt = [\"high\"]               # severities that require y/N confirmation",
-            "fix_on_install = true           # offer to apply safe fixes before install",
+            "fix_on_install = true           # offer to apply safe fixes before running scripts",
             "include_prerelease = false      # consider pre-release versions when fixing",
             "",
         ])
@@ -71,9 +72,9 @@ struct Init: ParsableCommand {
     }
 }
 
-private enum ProjectKind {
+enum ProjectKind {
     case node(String?)
-    case bun(String?)
+    case bun
     case pnpm
     case yarn
     case python
@@ -86,7 +87,7 @@ private enum ProjectKind {
         }
 
         if has("bun.lock") || has("bun.lockb") || has("bunfig.toml") {
-            return .bun(nil)
+            return .bun
         }
         if has("pnpm-lock.yaml") {
             return .pnpm
@@ -127,12 +128,5 @@ private enum ProjectKind {
         case .pnpm, .yarn: return "20"
         default: return nil
         }
-    }
-
-    var bunVersion: String? {
-        if case .bun(let v) = self {
-            return v ?? nil
-        }
-        return nil
     }
 }

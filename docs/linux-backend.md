@@ -52,7 +52,7 @@ plumbing:
   `VmPool` and a Unix domain socket listener. Auto-spawned by `fend` on first
   use via `setsid()` so it survives the CLI's process group.
 - `linux/src/pool.rs` — `VmPool` keeps one `VmEntry` per canonical project
-  path, allocates CIDs from `CID_BASE = 100`, holds the `RunningVm` handle,
+  path, allocates CIDs from a per-UID block, holds the `RunningVm` handle,
   ref-counts active sessions, and reaps `Running` VMs whose idle time exceeds
   `DEFAULT_IDLE_TTL` (30 min). Insert-before-unlock prevents concurrent
   `EnsureVm` calls for the same project from double-booting.
@@ -159,9 +159,9 @@ Phase 1 spike artifacts now live in the repo:
   plan, and supervise the first QEMU launch path before it grows into the full
   Linux host runner. The launch path now runs its own preflight before starting
   sidecars or QEMU; it checks only launch-time requirements, so Docker remains
-  a runtime-bootstrap concern, `passt` is required only for explicit
-  `--network passt`, and the default run path falls back to QEMU `user`
-  networking when `passt` is unavailable.
+  a runtime-bootstrap concern. `passt` is required for the default networking
+  and for `--network passt`; without it the launch fails, and QEMU `user`
+  networking is only used when requested explicitly.
 
 Runtime image architecture is now split by script. Tool download resolution is
 platform-aware, but the existing `swift/scripts/prepare-runtime.sh` still

@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::download::{
+    checksum_for, download_verified, fetch, fetch_text, run_host_command, sha256_file,
+};
 use crate::qemu::RuntimeArtifacts;
 
 const UBUNTU_BASE: &str = "https://cloud-images.ubuntu.com/releases/noble/release/unpacked";
@@ -10,7 +13,10 @@ const KERNEL_FILE: &str = "ubuntu-24.04-server-cloudimg-amd64-vmlinuz-generic";
 const INITRD_FILE: &str = "ubuntu-24.04-server-cloudimg-amd64-initrd-generic";
 const CLAUDE_DIST: &str =
     "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
+const CLAUDE_PLATFORM: &str = "linux-x64";
 const DOCKER_PLATFORM: &str = "linux/amd64";
+const ROOTFS_BUILDER_IMAGE: &str = "fend-linux-x86_64-rootfs-builder";
+const MKFS_IMAGE: &str = "fend-linux-x86_64-mkfs";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapOptions {
@@ -44,6 +50,15 @@ pub fn runtime_missing(runtime_dir: &Path) -> bool {
 }
 
 pub fn ensure_linux_runtime(options: &BootstrapOptions) -> Result<BootstrapReport, String> {
+    // A relative path would boot whatever kernel and rootfs happen to be in the
+    // current directory, which is usually the untrusted project.
+    if !options.runtime_dir.is_absolute() {
+        return Err(format!(
+            "runtime directory must be an absolute path, got {:?}",
+            options.runtime_dir
+        ));
+    }
+
     let artifacts = RuntimeArtifacts::from_runtime_dir(&options.runtime_dir);
     let metadata_path = options.runtime_dir.join("metadata.env");
     let needs_setup =
@@ -71,27 +86,10 @@ pub fn ensure_linux_runtime(options: &BootstrapOptions) -> Result<BootstrapRepor
     ensure_host_command("strings", "install binutils before running `fend`")?;
     ensure_docker_daemon()?;
 
-    let sha_sums_path = options.work_dir.join("SHA256SUMS");
-    ensure_ubuntu_sums(&sha_sums_path, options.force_downloads)?;
-    download_ubuntu_artifact(
-        KERNEL_FILE,
-        &artifacts.kernel,
-        &sha_sums_path,
-        options.force_downloads,
-        options,
-        "kernel",
-    )?;
-    download_ubuntu_artifact(
-        INITRD_FILE,
-        &artifacts.initrd,
-        &sha_sums_path,
-        options.force_downloads,
-        options,
-        "initrd",
-    )?;
-
+    // Before the downloads: without a guest agent they would be for nothing.
     let fendd_bin = resolve_fendd_binary()?;
-    maybe_download_claude(options)?;
+    download_ubuntu_artifacts(options, &artifacts)?;
+    maybe_download_claude(options);
     build_rootfs(options, &artifacts.rootfs, &artifacts.kernel, &fendd_bin)?;
     write_metadata(&metadata_path, &artifacts)?;
 
@@ -116,92 +114,87 @@ pub fn resolve_fendd_binary() -> Result<PathBuf, String> {
         ));
     }
 
-    for candidate in packaged_fendd_candidates() {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-
-    Err(
-        "packaged guest agent was not found; reinstall the Linux npm package or set FENDD_BIN"
-            .to_string(),
-    )
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            packaged_fendd_candidates(&exe)
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+        })
+        .ok_or_else(|| {
+            "packaged guest agent was not found; reinstall the Linux npm package or set FENDD_BIN"
+                .to_string()
+        })
 }
 
-fn packaged_fendd_candidates() -> Vec<PathBuf> {
+/// Where the guest agent belonging to the host binary `exe` may live. It runs
+/// as root in every VM, so this never looks at the current directory: that is
+/// usually the untrusted project.
+fn packaged_fendd_candidates(exe: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            if let Some(package_root) = bin_dir.parent() {
-                candidates.push(package_root.join("libexec/fendd"));
-            }
-            candidates.push(bin_dir.join("fendd"));
+    if let Some(bin_dir) = exe.parent() {
+        if let Some(package_root) = bin_dir.parent() {
+            candidates.push(package_root.join("libexec/fendd"));
         }
-
-        let mut cursor = exe.parent();
-        while let Some(dir) = cursor {
-            let repo_fendd = dir.join("fendd/target/x86_64-unknown-linux-musl/release/fendd");
-            if repo_fendd.is_file() {
-                candidates.push(repo_fendd);
-            }
-            let repo_root = dir.join("fendd/Cargo.toml");
-            if repo_root.is_file() {
-                candidates.push(dir.join("fendd/target/x86_64-unknown-linux-musl/release/fendd"));
-                break;
-            }
-            cursor = dir.parent();
-        }
+        candidates.push(bin_dir.join("fendd"));
     }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("packages/cli-linux-x64/libexec/fendd"));
-        candidates.push(cwd.join("fendd/target/x86_64-unknown-linux-musl/release/fendd"));
+    // Development build: <repo>/linux/target/[<triple>/]<profile>/fend.
+    if let Some(repo) = exe
+        .ancestors()
+        .find(|dir| dir.ends_with("linux/target"))
+        .and_then(|target| target.parent()?.parent())
+    {
+        candidates.push(repo.join("fendd/target/x86_64-unknown-linux-musl/release/fendd"));
     }
-
     candidates
 }
 
-fn maybe_download_claude(options: &BootstrapOptions) -> Result<(), String> {
-    if options.skip_claude {
-        return Ok(());
+/// Claude Code is optional, so a failed or rejected download only means the
+/// tool stays unavailable. Nothing unverified is ever installed.
+fn maybe_download_claude(options: &BootstrapOptions) {
+    let claude_path = default_claude_dir(&options.tools_dir).join("claude");
+    if options.skip_claude || claude_path.is_file() {
+        return;
     }
-
-    let claude_dir = default_claude_dir(&options.tools_dir);
-    let claude_path = claude_dir.join("claude");
-    if claude_path.is_file() {
-        return Ok(());
-    }
-
     status(options, "downloading optional Claude Code guest tool", "");
-    fs::create_dir_all(&claude_dir).map_err(|error| error.to_string())?;
-    let latest_url = format!("{CLAUDE_DIST}/latest");
-    let latest = run_capture("curl", vec!["-fsSL".to_string(), latest_url], None)?;
-    let version = String::from_utf8_lossy(&latest).trim().to_string();
-    if version.is_empty() {
-        return Ok(());
+    if let Err(error) = download_claude(&claude_path) {
+        eprintln!("fend: optional Claude Code guest tool was not installed: {error}");
     }
+}
 
-    let url = format!("{CLAUDE_DIST}/{version}/linux-x64/claude");
-    if let Err(error) = run_capture(
-        "curl",
-        vec![
-            "-fsSL".to_string(),
-            "-o".to_string(),
-            claude_path.display().to_string(),
-            url,
-        ],
-        None,
-    ) {
-        let _ = fs::remove_file(&claude_path);
-        if options.verbose {
-            eprintln!("fend: optional Claude download skipped: {error}");
-        }
-        return Ok(());
+fn download_claude(destination: &Path) -> Result<(), String> {
+    let latest = fetch_text(&format!("{CLAUDE_DIST}/latest"))?;
+    let version = latest.trim();
+    if !is_release_version(version) {
+        return Err(format!("unexpected Claude Code version {version:?}"));
     }
+    let release_url = format!("{CLAUDE_DIST}/{version}");
+    let manifest = fetch(&format!("{release_url}/manifest.json"))?;
+    let expected = claude_checksum(&manifest, CLAUDE_PLATFORM)?;
+    download_verified(
+        &format!("{release_url}/{CLAUDE_PLATFORM}/claude"),
+        destination,
+        &expected,
+    )?;
+    make_executable(destination)
+}
 
-    make_executable(&claude_path)?;
-    Ok(())
+/// The version becomes part of a URL, so it must not be able to redirect it.
+fn is_release_version(version: &str) -> bool {
+    version.starts_with(|ch: char| ch.is_ascii_digit())
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+}
+
+fn claude_checksum(manifest: &[u8], platform: &str) -> Result<String, String> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest)
+        .map_err(|error| format!("invalid Claude Code manifest: {error}"))?;
+    manifest["platforms"][platform]["checksum"]
+        .as_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| format!("Claude Code manifest has no checksum for {platform}"))
 }
 
 fn build_rootfs(
@@ -230,46 +223,39 @@ fn build_rootfs(
     fs::write(&dockerfile, rootfs_dockerfile(kernel_version.as_deref()))
         .map_err(|error| error.to_string())?;
 
-    run_capture(
+    let build_context = rootfs_build.to_string_lossy();
+    run_host_command(
         "docker",
-        vec![
-            "build".to_string(),
-            "--platform".to_string(),
-            DOCKER_PLATFORM.to_string(),
-            "--build-arg".to_string(),
-            format!("KERNEL_VERSION={}", kernel_version.unwrap_or_default()),
-            "-t".to_string(),
-            "fend-linux-x86_64-rootfs-builder".to_string(),
-            rootfs_build.display().to_string(),
+        &[
+            "build",
+            "--platform",
+            DOCKER_PLATFORM,
+            "--build-arg",
+            &format!("KERNEL_VERSION={}", kernel_version.unwrap_or_default()),
+            "-t",
+            ROOTFS_BUILDER_IMAGE,
+            &build_context,
         ],
-        None,
     )?;
 
-    let container_id = String::from_utf8_lossy(&run_capture(
+    let container = run_host_command(
         "docker",
-        vec![
-            "create".to_string(),
-            "--platform".to_string(),
-            DOCKER_PLATFORM.to_string(),
-            "fend-linux-x86_64-rootfs-builder".to_string(),
-            "/bin/true".to_string(),
+        &[
+            "create",
+            "--platform",
+            DOCKER_PLATFORM,
+            ROOTFS_BUILDER_IMAGE,
+            "/bin/true",
         ],
-        None,
-    )?)
-    .trim()
-    .to_string();
-
-    run_capture(
-        "docker",
-        vec![
-            "export".to_string(),
-            "-o".to_string(),
-            rootfs_tar.display().to_string(),
-            container_id.clone(),
-        ],
-        None,
     )?;
-    let _ = run_capture("docker", vec!["rm".to_string(), container_id], None);
+    let container = String::from_utf8_lossy(&container);
+    let container_id = container.trim();
+    let exported = run_host_command(
+        "docker",
+        &["export", "-o", &rootfs_tar.to_string_lossy(), container_id],
+    );
+    let _ = run_host_command("docker", &["rm", container_id]);
+    exported?;
 
     let mkfs_dockerfile = rootfs_build.join("Dockerfile.mkfs");
     fs::write(
@@ -277,19 +263,18 @@ fn build_rootfs(
         "FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs && rm -rf /var/lib/apt/lists/*\n",
     )
     .map_err(|error| error.to_string())?;
-    run_capture(
+    run_host_command(
         "docker",
-        vec![
-            "build".to_string(),
-            "--platform".to_string(),
-            DOCKER_PLATFORM.to_string(),
-            "-t".to_string(),
-            "fend-linux-x86_64-mkfs".to_string(),
-            "-f".to_string(),
-            mkfs_dockerfile.display().to_string(),
-            rootfs_build.display().to_string(),
+        &[
+            "build",
+            "--platform",
+            DOCKER_PLATFORM,
+            "-t",
+            MKFS_IMAGE,
+            "-f",
+            &mkfs_dockerfile.to_string_lossy(),
+            &build_context,
         ],
-        None,
     )?;
 
     let tar_size_mib = size_mib(&rootfs_tar)?;
@@ -298,6 +283,44 @@ fn build_rootfs(
         img_size_mib = 1024;
     }
 
+    create_atomically(rootfs_path, |image| {
+        make_rootfs_image(&rootfs_tar, image, img_size_mib)
+    })?;
+
+    let _ = fs::remove_file(&rootfs_tar);
+    let _ = fs::remove_dir_all(&rootfs_build);
+    let _ = run_host_command("docker", &["rmi", ROOTFS_BUILDER_IMAGE, MKFS_IMAGE]);
+    Ok(())
+}
+
+/// Let `create` write a temporary file next to `destination` and move it into
+/// place once complete. An interrupted `create` thus never leaves a partial
+/// file that would pass for the finished one.
+fn create_atomically(
+    destination: &Path,
+    create: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut temp_name = destination.file_name().unwrap_or_default().to_os_string();
+    temp_name.push(".tmp");
+    let temp = destination.with_file_name(temp_name);
+
+    let _ = fs::remove_file(&temp);
+    let result = create(&temp).and_then(|()| {
+        fs::rename(&temp, destination)
+            .map_err(|error| format!("cannot create {}: {error}", destination.display()))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Turn the exported container filesystem `rootfs_tar` into the ext4 `image`.
+fn make_rootfs_image(rootfs_tar: &Path, image: &Path, size_mib: u64) -> Result<(), String> {
+    let (Some(output_dir), Some(image_name)) = (image.parent(), image.file_name()) else {
+        return Err(format!("invalid rootfs image path {}", image.display()));
+    };
+    let image_name = image_name.to_string_lossy();
     let mkfs_script = format!(
         "set -euo pipefail\n\
          mkdir -p /rootfs_dir\n\
@@ -306,44 +329,26 @@ fn build_rootfs(
          mkdir -p /rootfs_dir/proc /rootfs_dir/sys /rootfs_dir/dev /rootfs_dir/dev/pts /rootfs_dir/run /rootfs_dir/tmp\n\
          chmod 1777 /rootfs_dir/tmp\n\
          if [ -f /rootfs_dir/etc/hosts.fend ]; then cp /rootfs_dir/etc/hosts.fend /rootfs_dir/etc/hosts; rm /rootfs_dir/etc/hosts.fend; fi\n\
-         mke2fs -t ext4 -d /rootfs_dir -L fend-rootfs -m 1 -N 100000 /output/rootfs.img {img_size_mib}M\n"
+         mke2fs -t ext4 -d /rootfs_dir -L fend-rootfs -m 1 -N 100000 /output/{image_name} {size_mib}M\n"
     );
-    run_capture(
+    run_host_command(
         "docker",
-        vec![
-            "run".to_string(),
-            "--rm".to_string(),
-            "--platform".to_string(),
-            DOCKER_PLATFORM.to_string(),
-            "-v".to_string(),
-            format!("{}:/rootfs.tar:ro", rootfs_tar.display()),
-            "-v".to_string(),
-            format!("{}:/output", options.runtime_dir.display()),
-            "fend-linux-x86_64-mkfs".to_string(),
-            "/bin/bash".to_string(),
-            "-c".to_string(),
-            mkfs_script,
+        &[
+            "run",
+            "--rm",
+            "--platform",
+            DOCKER_PLATFORM,
+            "-v",
+            &format!("{}:/rootfs.tar:ro", rootfs_tar.display()),
+            "-v",
+            &format!("{}:/output", output_dir.display()),
+            MKFS_IMAGE,
+            "/bin/bash",
+            "-c",
+            &mkfs_script,
         ],
-        None,
-    )?;
-
-    let _ = fs::remove_file(&rootfs_tar);
-    let _ = fs::remove_dir_all(&rootfs_build);
-    let _ = run_capture(
-        "docker",
-        vec![
-            "rmi".to_string(),
-            "fend-linux-x86_64-rootfs-builder".to_string(),
-            "fend-linux-x86_64-mkfs".to_string(),
-        ],
-        None,
-    );
-
-    if !rootfs_path.is_file() {
-        return Err("rootfs.img was not created".to_string());
-    }
-
-    Ok(())
+    )
+    .map(|_| ())
 }
 
 fn rootfs_dockerfile(kernel_version: Option<&str>) -> String {
@@ -402,7 +407,7 @@ fn rootfs_dockerfile(kernel_version: Option<&str>) -> String {
 }
 
 fn detect_kernel_version(kernel_path: &Path) -> Result<Option<String>, String> {
-    let output = run_capture("strings", vec![kernel_path.display().to_string()], None)?;
+    let output = run_host_command("strings", &[&kernel_path.to_string_lossy()])?;
     let stdout = String::from_utf8_lossy(&output);
     Ok(stdout
         .lines()
@@ -447,97 +452,33 @@ fn write_metadata(metadata_path: &Path, artifacts: &RuntimeArtifacts) -> Result<
     .map_err(|error| error.to_string())
 }
 
-fn ensure_ubuntu_sums(path: &Path, force: bool) -> Result<(), String> {
-    if path.is_file() && !force {
-        return Ok(());
-    }
-    download_to_path(&format!("{UBUNTU_BASE}/SHA256SUMS"), path)
-}
-
-fn download_ubuntu_artifact(
-    file_name: &str,
-    destination: &Path,
-    sha_sums_path: &Path,
-    force: bool,
+fn download_ubuntu_artifacts(
     options: &BootstrapOptions,
-    label: &str,
+    artifacts: &RuntimeArtifacts,
 ) -> Result<(), String> {
-    if destination.is_file() && !force {
+    let wanted = [
+        (KERNEL_FILE, &artifacts.kernel, "kernel"),
+        (INITRD_FILE, &artifacts.initrd, "initrd"),
+    ]
+    .into_iter()
+    .filter(|(_, destination, _)| options.force_downloads || !destination.is_file())
+    .collect::<Vec<_>>();
+    if wanted.is_empty() {
         return Ok(());
     }
-    status(options, "downloading", label);
-    download_to_path(&format!("{UBUNTU_BASE}/{file_name}"), destination)?;
-    verify_ubuntu_checksum(file_name, destination, sha_sums_path)
-}
 
-fn download_to_path(url: &str, destination: &Path) -> Result<(), String> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    // Never cached: Ubuntu replaces the images behind these URLs in place.
+    let checksums = fetch_text(&format!("{UBUNTU_BASE}/SHA256SUMS"))?;
+    for (file_name, destination, label) in wanted {
+        status(options, "downloading", label);
+        let expected = checksum_for(&checksums, file_name)?;
+        download_verified(
+            &format!("{UBUNTU_BASE}/{file_name}"),
+            destination,
+            &expected,
+        )?;
     }
-    let temp = destination.with_extension("tmp");
-    run_capture(
-        "curl",
-        vec![
-            "-fL".to_string(),
-            "--retry".to_string(),
-            "3".to_string(),
-            "--retry-delay".to_string(),
-            "2".to_string(),
-            "-o".to_string(),
-            temp.display().to_string(),
-            url.to_string(),
-        ],
-        None,
-    )?;
-    fs::rename(temp, destination).map_err(|error| error.to_string())
-}
-
-fn verify_ubuntu_checksum(
-    file_name: &str,
-    destination: &Path,
-    sha_sums_path: &Path,
-) -> Result<(), String> {
-    let sums = fs::read_to_string(sha_sums_path).map_err(|error| error.to_string())?;
-    let expected = sums.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let sha = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
-        (name == file_name).then_some(sha.to_string())
-    });
-    let Some(expected) = expected else {
-        return Err(format!("Ubuntu SHA256SUMS did not contain {file_name}"));
-    };
-    let actual = sha256_file(destination)?;
-    if actual == expected {
-        Ok(())
-    } else {
-        let _ = fs::remove_file(destination);
-        Err(format!("checksum mismatch for {file_name}"))
-    }
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    if let Ok(output) = run_capture("sha256sum", vec![path.display().to_string()], None) {
-        return parse_checksum_output(&output);
-    }
-    let output = run_capture(
-        "shasum",
-        vec![
-            "-a".to_string(),
-            "256".to_string(),
-            path.display().to_string(),
-        ],
-        None,
-    )?;
-    parse_checksum_output(&output)
-}
-
-fn parse_checksum_output(output: &[u8]) -> Result<String, String> {
-    String::from_utf8_lossy(output)
-        .split_whitespace()
-        .next()
-        .map(|value| value.to_string())
-        .ok_or_else(|| "checksum command returned empty output".to_string())
+    Ok(())
 }
 
 fn size_mib(path: &Path) -> Result<u64, String> {
@@ -558,36 +499,10 @@ fn ensure_host_command(program: &str, guidance: &str) -> Result<(), String> {
 }
 
 fn ensure_docker_daemon() -> Result<(), String> {
-    if run_capture("docker", vec!["info".to_string()], None).is_ok() {
+    if run_host_command("docker", &["info"]).is_ok() {
         Ok(())
     } else {
         Err("Docker is installed but the daemon is not running".to_string())
-    }
-}
-
-fn run_capture(program: &str, args: Vec<String>, cwd: Option<&Path>) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(program);
-    command.args(&args);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    let output = command.output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("required host tool {program:?} was not found in PATH")
-        } else {
-            format!("failed to start {program:?}: {error}")
-        }
-    })?;
-
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            Err(format!("{program:?} exited with status {}", output.status))
-        } else {
-            Err(format!("{program:?} failed: {stderr}"))
-        }
     }
 }
 
@@ -629,6 +544,100 @@ mod tests {
         fs::create_dir_all(&runtime_dir).unwrap();
         assert!(runtime_missing(&runtime_dir));
         let _ = fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn rootfs_only_appears_once_it_is_complete() {
+        let dir = PathBuf::from(format!("/tmp/fend-bootstrap-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rootfs = dir.join("rootfs.img");
+        let temp = dir.join("rootfs.img.tmp");
+        // Left behind by a build that was killed.
+        fs::write(&temp, b"stale").unwrap();
+
+        let error = create_atomically(&rootfs, |image| {
+            assert_eq!(image, temp);
+            assert!(!image.exists());
+            fs::write(image, b"partial").unwrap();
+            assert!(!rootfs.exists());
+            Err("mke2fs failed".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(error, "mke2fs failed");
+        assert!(!rootfs.exists());
+        assert!(!temp.exists());
+
+        // Success without an image is still a failure.
+        assert!(create_atomically(&rootfs, |_| Ok(())).is_err());
+        assert!(!rootfs.exists());
+
+        create_atomically(&rootfs, |image| {
+            fs::write(image, b"complete").map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&rootfs).unwrap(), b"complete");
+        assert!(!temp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_runtime_dir_is_refused_before_anything_runs() {
+        let options = BootstrapOptions {
+            runtime_dir: PathBuf::from("runtime"),
+            work_dir: PathBuf::from("/nonexistent/work"),
+            tools_dir: PathBuf::from("/nonexistent/tools"),
+            rebuild_rootfs: false,
+            force_downloads: false,
+            skip_claude: true,
+            verbose: false,
+        };
+
+        let error = ensure_linux_runtime(&options).unwrap_err();
+
+        assert!(error.contains("must be an absolute path"), "{error}");
+    }
+
+    #[test]
+    fn guest_agent_is_only_looked_up_relative_to_the_host_binary() {
+        assert_eq!(
+            packaged_fendd_candidates(Path::new("/pkg/cli-linux-x64/bin/fend")),
+            [
+                PathBuf::from("/pkg/cli-linux-x64/libexec/fendd"),
+                PathBuf::from("/pkg/cli-linux-x64/bin/fendd"),
+            ]
+        );
+        assert_eq!(
+            packaged_fendd_candidates(Path::new("/repo/linux/target/debug/fend")).last(),
+            Some(&PathBuf::from(
+                "/repo/fendd/target/x86_64-unknown-linux-musl/release/fendd"
+            ))
+        );
+    }
+
+    #[test]
+    fn claude_checksum_comes_from_the_matching_platform() {
+        let manifest = br#"{
+            "version": "2.0.1",
+            "platforms": {
+                "linux-arm64": {"checksum": "aa", "size": 1},
+                "linux-x64": {"checksum": "bb", "size": 2}
+            }
+        }"#;
+
+        assert_eq!(claude_checksum(manifest, "linux-x64").unwrap(), "bb");
+        assert!(claude_checksum(manifest, "win32-x64").is_err());
+        assert!(claude_checksum(b"{}", "linux-x64").is_err());
+        assert!(claude_checksum(b"<html>", "linux-x64").is_err());
+    }
+
+    #[test]
+    fn claude_version_cannot_alter_the_download_url() {
+        assert!(is_release_version("2.0.1"));
+        assert!(is_release_version("2.0.1-beta.3"));
+        for version in ["", "latest", "2/../../evil", "2..1", "2.0.1?x=1", "<html>"] {
+            assert!(!is_release_version(version), "{version:?}");
+        }
     }
 
     #[test]

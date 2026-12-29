@@ -41,8 +41,9 @@ final class ConfigTests: XCTestCase {
 
     // MARK: - Load from non-existent file
 
-    func testLoadFromNonExistentReturnsDefaults() {
-        let config = FendConfig.load(from: URL(fileURLWithPath: "/nonexistent/path"))
+    func testLoadFromNonExistentReturnsDefaults() throws {
+        // No policy files: the test must not depend on the host's own policy.
+        let config = try FendConfig.load(from: URL(fileURLWithPath: "/nonexistent/path"), policyFiles: [])
         XCTAssertNil(config.runtime.node)
         XCTAssertNil(config.runtime.bun)
         XCTAssertEqual(config.vm.cpus, 2)
@@ -51,78 +52,78 @@ final class ConfigTests: XCTestCase {
 
     // MARK: - TOML parsing
 
-    func testParseTOMLRuntime() {
+    func testParseTOMLRuntime() throws {
         let toml = """
         [runtime]
         node = "22.11.0"
         bun = "1.1.0"
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.runtime.node, "22.11.0")
         XCTAssertEqual(config.runtime.bun, "1.1.0")
     }
 
-    func testParseTOMLVM() {
+    func testParseTOMLVM() throws {
         let toml = """
         [vm]
         cpus = 4
         memory = "4GB"
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.vm.cpus, 4)
         XCTAssertEqual(config.vm.memoryMB, 4096) // 4GB = 4096MB
     }
 
-    func testParseTOMLMemoryMB() {
+    func testParseTOMLMemoryMB() throws {
         let toml = """
         [vm]
         memory = "512MB"
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.vm.memoryMB, 512)
     }
 
-    func testParseTOMLMemoryPlainNumber() {
+    func testParseTOMLMemoryPlainNumber() throws {
         let toml = """
         [vm]
         memory = 1024
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.vm.memoryMB, 1024)
     }
 
-    func testParseTOMLNetwork() {
+    func testParseTOMLNetwork() throws {
         let toml = """
         [network]
         mode = "off"
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.network.mode, .off)
     }
 
-    func testParseTOMLNetworkAliases() {
-        XCTAssertEqual(FendConfig.parse(toml: "[network]\nmode = \"disabled\"").network.mode, .off)
-        XCTAssertEqual(FendConfig.parse(toml: "[network]\nmode = \"enabled\"").network.mode, .on)
+    func testParseTOMLNetworkAliases() throws {
+        XCTAssertEqual(try FendConfig.parse(toml: "[network]\nmode = \"disabled\"").network.mode, .off)
+        XCTAssertEqual(try FendConfig.parse(toml: "[network]\nmode = \"enabled\"").network.mode, .on)
     }
 
-    func testParseTOMLWatch() {
+    func testParseTOMLWatch() throws {
         let toml = """
         [watch]
         mode = "polling"
         poll_interval_ms = 750
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.watch.mode, .polling)
         XCTAssertEqual(config.watch.pollIntervalMs, 750)
     }
 
-    func testParseTOMLWatchAliases() {
-        XCTAssertEqual(FendConfig.parse(toml: "[watch]\nmode = \"poll\"").watch.mode, .polling)
-        XCTAssertEqual(FendConfig.parse(toml: "[watch]\nmode = \"inotify\"").watch.mode, .native)
-        XCTAssertEqual(FendConfig.parse(toml: "[watch]\nmode = \"sync\"").watch.mode, .mirror)
+    func testParseTOMLWatchAliases() throws {
+        XCTAssertEqual(try FendConfig.parse(toml: "[watch]\nmode = \"poll\"").watch.mode, .polling)
+        XCTAssertEqual(try FendConfig.parse(toml: "[watch]\nmode = \"inotify\"").watch.mode, .native)
+        XCTAssertEqual(try FendConfig.parse(toml: "[watch]\nmode = \"sync\"").watch.mode, .mirror)
     }
 
-    func testParseTOMLWithComments() {
+    func testParseTOMLWithComments() throws {
         let toml = """
         # This is a comment
         [runtime]
@@ -131,91 +132,66 @@ final class ConfigTests: XCTestCase {
         [vm]
         cpus = 8  # more cores
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.runtime.node, "22")
         XCTAssertEqual(config.vm.cpus, 8)
     }
 
-    func testParseTOMLEmpty() {
-        let config = FendConfig.parse(toml: "")
+    func testParseTOMLEmpty() throws {
+        let config = try FendConfig.parse(toml: "")
         XCTAssertNil(config.runtime.node)
         XCTAssertEqual(config.vm.cpus, 2)
     }
 
-    func testParseTOMLUnknownSections() {
-        let toml = """
-        [unknown]
-        key = "value"
-
-        [runtime]
-        node = "20"
-        """
-        let config = FendConfig.parse(toml: toml)
-        XCTAssertEqual(config.runtime.node, "20")
-    }
-
-    func testParseDiagnosticsForInvalidValues() {
-        let toml = """
-        [vm]
-        cpus = 0
-        memory = "massive"
-
-        [network]
-        mode = "blocked"
-
+    func testParseTOMLAuditArrays() throws {
+        let config = try FendConfig.parse(toml: """
         [audit]
-        rebuild = "sometimes"
-        level = "paranoid"
-        """
-
-        let result = FendConfig.parseWithDiagnostics(toml: toml)
-
-        XCTAssertEqual(result.config.vm.cpus, 2)
-        XCTAssertEqual(result.config.vm.memoryMB, 2048)
-        XCTAssertEqual(result.config.network.mode, .on)
-        XCTAssertEqual(result.config.audit.rebuild, true)
-        XCTAssertEqual(result.config.audit.level, .strict)
-        XCTAssertEqual(result.diagnostics.map(\.line), [2, 3, 6, 9, 10])
-        XCTAssertTrue(result.diagnostics.map(\.message).contains("invalid network.mode value 'blocked' ignored"))
+        block = ["High", "medium",] # trailing comma
+        prompt = [ ]
+        """)
+        // Added to the defaults, which a project can't remove.
+        XCTAssertEqual(config.audit.block, ["malware", "critical", "high", "medium"])
+        XCTAssertEqual(config.audit.prompt, ["high"])
     }
 
-    func testParseDiagnosticsForInvalidWatchValues() {
-        let toml = """
-        [watch]
-        mode = "telepathy"
-        poll_interval_ms = 0
-        """
-
-        let result = FendConfig.parseWithDiagnostics(toml: toml)
-
-        XCTAssertEqual(result.config.watch.mode, .auto)
-        XCTAssertEqual(result.config.watch.pollIntervalMs, 500)
-        XCTAssertEqual(result.diagnostics, [
-            ConfigDiagnostic(line: 2, message: "invalid watch.mode value 'telepathy' ignored"),
-            ConfigDiagnostic(line: 3, message: "invalid watch.poll_interval_ms value '0' ignored"),
-        ])
+    func testParseThrowsOnAnythingItDoesNotUnderstand() {
+        // Each problem is on line 2.
+        let malformed = [
+            "\nnode = \"22\"", // outside a section
+            "\n[future]",
+            "\n[network",
+            "[network]\nmode \"off\"",
+            "[network]\nmode = \"blocked\"",
+            "[runtime]\npython = \"3.12\"",
+            "[vm]\ncpus = 0",
+            "[vm]\ncpus = many",
+            "[vm]\nmemory = \"massive\"",
+            "[watch]\nmode = \"telepathy\"",
+            "[watch]\npoll_interval_ms = 0",
+            "[audit]\nlevel = \"paranoid\"",
+            "[audit]\nrebuild = \"sometimes\"",
+            "[audit]\nauto_approve_in_ci = 0",
+            "[audit]\nblock = \"high\"",
+            "[audit]\nblock = [\"high\"",
+            "[audit]\nblock = [\"high\",, \"low\"]",
+            "[audit]\nblock = [high]",
+            "[audit]\nprompt = [\"hihg\"]",
+        ]
+        for toml in malformed {
+            assertInvalid(toml, mentioning: "line 2:")
+        }
     }
 
-    func testParseDiagnosticsForUnknownKeysAndSections() {
-        let toml = """
-        [runtime]
-        node = "22"
-        python = "3.12"
+    func testParseTOMLMemoryBounds() throws {
+        XCTAssertEqual(try FendConfig.parse(toml: "[vm]\nmemory = \"256MB\"").vm.memoryMB, 256)
+        XCTAssertEqual(try FendConfig.parse(toml: "[vm]\nmemory = \"64GB\"").vm.memoryMB, 65536)
 
-        [future]
-        enabled = true
-        """
-
-        let result = FendConfig.parseWithDiagnostics(toml: toml)
-
-        XCTAssertEqual(result.config.runtime.node, "22")
-        XCTAssertEqual(result.diagnostics, [
-            ConfigDiagnostic(line: 3, message: "unknown key runtime.python ignored"),
-            ConfigDiagnostic(line: 5, message: "unknown section [future] ignored"),
-        ])
+        for memory in ["0", "255MB", "65537MB", "65GB", "\(UInt64.max)", "\(UInt64.max)GB", "-1"] {
+            assertInvalid("[vm]\nmemory = \"\(memory)\"", mentioning: "vm.memory")
+        }
     }
 
-    func testParseTOMLFull() {
+    func testParseTOMLFull() throws {
         let toml = """
         [runtime]
         node = "22.11.0"
@@ -232,7 +208,7 @@ final class ConfigTests: XCTestCase {
         mode = "native"
         poll_interval_ms = 250
         """
-        let config = FendConfig.parse(toml: toml)
+        let config = try FendConfig.parse(toml: toml)
         XCTAssertEqual(config.runtime.node, "22.11.0")
         XCTAssertEqual(config.runtime.bun, "1.1.0")
         XCTAssertEqual(config.vm.cpus, 4)
@@ -240,5 +216,20 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(config.network.mode, .off)
         XCTAssertEqual(config.watch.mode, .native)
         XCTAssertEqual(config.watch.pollIntervalMs, 250)
+    }
+
+    private func assertInvalid(
+        _ toml: String,
+        mentioning text: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try FendConfig.parse(toml: toml), toml, file: file, line: line) { error in
+            guard case FendError.invalidConfig(let message) = error else {
+                XCTFail("expected .invalidConfig, got \(error)", file: file, line: line)
+                return
+            }
+            XCTAssertTrue(message.contains(text), message, file: file, line: line)
+        }
     }
 }

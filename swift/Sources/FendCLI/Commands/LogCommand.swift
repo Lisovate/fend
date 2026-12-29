@@ -23,7 +23,7 @@ struct Log: ParsableCommand {
     @Option(name: .long, help: "Filter by filesystem risk: low, medium, high, or unknown.")
     var fsRisk: String?
 
-    @Option(name: .long, help: "Filter by audit decision, e.g. clean, approved, blocked, denied, skipped.")
+    @Option(name: .long, help: "Filter by audit decision, e.g. clean, approved, blocked, denied, skipped, failed.")
     var auditDecision: String?
 
     @Flag(name: .long, help: "Only show commands with non-zero exit codes.")
@@ -140,8 +140,9 @@ struct Log: ParsableCommand {
 
     private func parseAuditDecisionFilter(_ raw: String?) throws -> String? {
         guard let value = raw?.lowercased() else { return nil }
-        guard ["clean", "approved", "blocked", "denied", "skipped"].contains(value) else {
-            throw ValidationError("--audit-decision must be 'clean', 'approved', 'blocked', 'denied', or 'skipped'")
+        guard AuditDecision(rawValue: value) != nil else {
+            let allowed = AuditDecision.allCases.map(\.rawValue).joined(separator: ", ")
+            throw ValidationError("--audit-decision must be one of: \(allowed)")
         }
         return value
     }

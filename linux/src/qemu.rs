@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth;
 use crate::tools::ResolvedVirtiofsd;
+use crate::wire::base64_encode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,7 +30,8 @@ impl NetworkMode {
                 "-device",
                 "virtio-net-pci,netdev=net0",
             ],
-            Self::Off => &[],
+            // Without an explicit "none", QEMU adds a default user-mode NIC.
+            Self::Off => &["-nic", "none"],
         }
     }
 }
@@ -69,12 +72,15 @@ pub struct SharePlan {
     pub source: PathBuf,
     pub socket: PathBuf,
     pub log: PathBuf,
+    /// Reject guest writes at the virtiofsd boundary.
+    pub readonly: bool,
     pub virtiofsd: ResolvedVirtiofsd,
 }
 
 impl SharePlan {
     pub fn virtiofsd_command(&self) -> (String, Vec<String>) {
-        self.virtiofsd.command(&self.socket, &self.source)
+        self.virtiofsd
+            .command(&self.socket, &self.source, self.readonly)
     }
 
     fn qemu_chardev_arg(&self) -> String {
@@ -143,6 +149,8 @@ pub struct LaunchPlan {
     pub kernel_cmdline: String,
     pub run_dir: PathBuf,
     pub log_dir: PathBuf,
+    /// Raw disk carrying the per-boot guest auth token.
+    pub auth_image: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,32 +182,21 @@ pub fn build_launch_plan(config: &LaunchConfig) -> Result<LaunchPlan, PlanError>
     validate(config)?;
 
     let log_dir = config.run_dir.join("logs");
+    let share = |name: &'static str, source: &Path, readonly: bool| SharePlan {
+        name,
+        tag: name,
+        source: source.to_path_buf(),
+        socket: config.run_dir.join(format!("{name}.sock")),
+        log: log_dir.join(format!("virtiofsd-{name}.log")),
+        readonly,
+        virtiofsd: config.virtiofsd.clone(),
+    };
     let shares = vec![
-        share(
-            "workspace",
-            "workspace",
-            &config.workspace,
-            &config.run_dir,
-            &log_dir,
-            &config.virtiofsd,
-        ),
-        share(
-            "cache",
-            "cache",
-            &config.cache_dir,
-            &config.run_dir,
-            &log_dir,
-            &config.virtiofsd,
-        ),
-        share(
-            "tools",
-            "tools",
-            &config.tools_dir,
-            &config.run_dir,
-            &log_dir,
-            &config.virtiofsd,
-        ),
+        share("workspace", &config.workspace, false),
+        share("cache", &config.cache_dir, false),
+        share("tools", &config.tools_dir, true),
     ];
+    let auth_image = auth::image_path(&config.run_dir);
     let kernel_cmdline = kernel_cmdline(config.epoch, &config.guest_workspace);
 
     let mut args = vec![
@@ -230,6 +227,12 @@ pub fn build_launch_plan(config: &LaunchConfig) -> Result<LaunchPlan, PlanError>
             config.artifacts.rootfs.display()
         ),
         "-snapshot".to_string(),
+        // Must follow the root filesystem, which has to stay /dev/vda.
+        "-drive".to_string(),
+        format!(
+            "file={},if=virtio,format=raw,readonly=on",
+            auth_image.display()
+        ),
         "-device".to_string(),
         format!(
             "vhost-vsock-pci,id=fend-vsock,guest-cid={}",
@@ -267,13 +270,16 @@ pub fn build_launch_plan(config: &LaunchConfig) -> Result<LaunchPlan, PlanError>
         kernel_cmdline,
         run_dir: config.run_dir.clone(),
         log_dir,
+        auth_image,
     })
 }
 
 fn kernel_cmdline(epoch: i64, guest_workspace: &str) -> String {
+    // Any guest process can read /proc/cmdline, so this only announces the
+    // auth disk; the token itself must never appear here.
     format!(
-        "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet fend.epoch={epoch} fend.cwd={}",
-        base64(guest_workspace.as_bytes())
+        "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet fend.epoch={epoch} fend.cwd={} fend.auth=1",
+        base64_encode(guest_workspace.as_bytes())
     )
 }
 
@@ -293,57 +299,12 @@ fn validate(config: &LaunchConfig) -> Result<(), PlanError> {
     Ok(())
 }
 
-fn share(
-    name: &'static str,
-    tag: &'static str,
-    source: &Path,
-    run_dir: &Path,
-    log_dir: &Path,
-    virtiofsd: &ResolvedVirtiofsd,
-) -> SharePlan {
-    SharePlan {
-        name,
-        tag,
-        source: source.to_path_buf(),
-        socket: run_dir.join(format!("{name}.sock")),
-        log: log_dir.join(format!("virtiofsd-{name}.log")),
-        virtiofsd: virtiofsd.clone(),
-    }
-}
-
-fn base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn launch_plan_matches_spike_command_shape() {
+    fn launch_plan_has_expected_command_shape() {
         let plan = build_launch_plan(&sample_config(NetworkMode::Passt)).unwrap();
 
         assert_eq!(plan.qemu_program, "qemu-system-x86_64");
@@ -351,7 +312,7 @@ mod tests {
         assert_eq!(plan.log_dir, PathBuf::from("/tmp/fend run/logs"));
         assert_eq!(
             plan.kernel_cmdline,
-            "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZQ=="
+            "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZQ== fend.auth=1"
         );
 
         assert_eq!(
@@ -404,6 +365,8 @@ mod tests {
                 "-drive",
                 "file=/home/pawel/.fend/runtime/linux-x86_64/rootfs.img,if=virtio,format=raw,cache=writeback",
                 "-snapshot",
+                "-drive",
+                "file=/tmp/fend run/auth.img,if=virtio,format=raw,readonly=on",
                 "-device",
                 "vhost-vsock-pci,id=fend-vsock,guest-cid=42",
                 "-chardev",
@@ -445,13 +408,34 @@ mod tests {
         assert!(!off
             .qemu_args
             .contains(&"virtio-net-pci,netdev=net0".to_string()));
+        assert!(off
+            .qemu_args
+            .windows(2)
+            .any(|args| args == ["-nic", "none"]));
+        assert!(!passt.qemu_args.contains(&"-nic".to_string()));
+    }
+
+    #[test]
+    fn only_the_tools_share_is_readonly() {
+        let plan = build_launch_plan(&sample_config(NetworkMode::Off)).unwrap();
+
+        for share in &plan.shares {
+            let (_, args) = share.virtiofsd_command();
+            assert_eq!(share.readonly, share.name == "tools", "{}", share.name);
+            assert_eq!(
+                args.contains(&"--readonly".to_string()),
+                share.readonly,
+                "{}",
+                share.name
+            );
+        }
     }
 
     #[test]
     fn kernel_command_line_base64_encodes_guest_workspace() {
         assert_eq!(
             kernel_cmdline(7, "/workspace/project a"),
-            "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet fend.epoch=7 fend.cwd=L3dvcmtzcGFjZS9wcm9qZWN0IGE="
+            "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet fend.epoch=7 fend.cwd=L3dvcmtzcGFjZS9wcm9qZWN0IGE= fend.auth=1"
         );
     }
 
@@ -511,6 +495,8 @@ mod tests {
                     "/home/pawel/project with spaces".to_string(),
                     "--sandbox".to_string(),
                     "chroot".to_string(),
+                    "--translate-uid=map:1000:0:1".to_string(),
+                    "--translate-gid=map:1000:0:1".to_string(),
                 ]
             )
         );

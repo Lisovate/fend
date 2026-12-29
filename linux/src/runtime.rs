@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::download::{checksum_for, download_verified, fetch, fetch_text, run_host_command};
+use crate::project_config::ProjectConfig;
+
 pub const GUEST_TOOL_PATH_PREPEND_ENV: &str = "FEND_TOOL_PATH_PREPEND";
 const NODE_INDEX_URL: &str = "https://nodejs.org/dist/index.json";
 const BUN_RELEASES_URL: &str = "https://api.github.com/repos/oven-sh/bun/releases?per_page=100";
@@ -27,12 +30,6 @@ enum GuestTool {
     Node,
     Bun,
     Claude,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct RuntimePins {
-    node: Option<String>,
-    bun: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +71,7 @@ pub fn prepare_guest_command(
     command: &[String],
     workspace: &Path,
     tools_dir: &Path,
+    project: &ProjectConfig,
 ) -> Result<PreparedGuestCommand, String> {
     if command.is_empty() {
         return Ok(PreparedGuestCommand {
@@ -90,8 +88,8 @@ pub fn prepare_guest_command(
     };
 
     match tool {
-        GuestTool::Node => prepare_node_command(command, workspace, tools_dir),
-        GuestTool::Bun => prepare_bun_command(command, workspace, tools_dir),
+        GuestTool::Node => prepare_node_command(command, workspace, tools_dir, project),
+        GuestTool::Bun => prepare_bun_command(command, tools_dir, project),
         GuestTool::Claude => {
             if guest_tool_exists(tools_dir, "claude") {
                 Ok(PreparedGuestCommand {
@@ -112,8 +110,9 @@ fn prepare_node_command(
     command: &[String],
     workspace: &Path,
     tools_dir: &Path,
+    project: &ProjectConfig,
 ) -> Result<PreparedGuestCommand, String> {
-    let runtime = ensure_node_runtime(workspace, tools_dir)?;
+    let runtime = ensure_node_runtime(workspace, tools_dir, project)?;
     let guest_bin = format!("{GUEST_TOOLS_ROOT}/{}/bin", runtime.dir_name);
     let guest_root = format!("{GUEST_TOOLS_ROOT}/{}", runtime.dir_name);
     let guest_node = format!("{guest_bin}/node");
@@ -193,10 +192,10 @@ fn ensure_host_runtime_script(
 
 fn prepare_bun_command(
     command: &[String],
-    workspace: &Path,
     tools_dir: &Path,
+    project: &ProjectConfig,
 ) -> Result<PreparedGuestCommand, String> {
-    let runtime = ensure_bun_runtime(workspace, tools_dir)?;
+    let runtime = ensure_bun_runtime(tools_dir, project)?;
     let guest_dir = format!("{GUEST_TOOLS_ROOT}/{}", runtime.dir_name);
     let bun = format!("{guest_dir}/bun");
     let rewritten = match command[0].as_str() {
@@ -219,11 +218,15 @@ fn prepare_bun_command(
     })
 }
 
-fn ensure_node_runtime(workspace: &Path, tools_dir: &Path) -> Result<ResolvedRuntime, String> {
+fn ensure_node_runtime(
+    workspace: &Path,
+    tools_dir: &Path,
+    project: &ProjectConfig,
+) -> Result<ResolvedRuntime, String> {
     let installed = installed_runtimes(tools_dir, "node-", NODE_PLATFORM_SUFFIX);
 
-    if let Some(requested) = load_runtime_pins(workspace).node {
-        return ensure_node_requirement(&requested, tools_dir, &installed);
+    if let Some(requested) = &project.node {
+        return ensure_node_requirement(requested, tools_dir, &installed);
     }
 
     for file in [".node-version", ".nvmrc"] {
@@ -297,11 +300,14 @@ fn ensure_node_version(version: &str, tools_dir: &Path) -> Result<ResolvedRuntim
     Ok(runtime)
 }
 
-fn ensure_bun_runtime(workspace: &Path, tools_dir: &Path) -> Result<ResolvedRuntime, String> {
+fn ensure_bun_runtime(
+    tools_dir: &Path,
+    project: &ProjectConfig,
+) -> Result<ResolvedRuntime, String> {
     let installed = installed_runtimes(tools_dir, "bun-", BUN_PLATFORM_SUFFIX);
 
-    if let Some(requested) = load_runtime_pins(workspace).bun {
-        return ensure_bun_requirement(&requested, tools_dir, &installed);
+    if let Some(requested) = &project.bun {
+        return ensure_bun_requirement(requested, tools_dir, &installed);
     }
 
     if let Some(host) = host_bun_version() {
@@ -431,67 +437,6 @@ fn select_latest_installed_runtime(
         })
 }
 
-fn load_runtime_pins(workspace: &Path) -> RuntimePins {
-    let Ok(content) = std::fs::read_to_string(workspace.join(".fend.toml")) else {
-        return RuntimePins::default();
-    };
-
-    let mut section = String::new();
-    let mut pins = RuntimePins::default();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_string();
-            continue;
-        }
-
-        let Some((key, raw_value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if section != "runtime" {
-            continue;
-        }
-
-        let key = key.trim();
-        let mut value = strip_inline_comment(raw_value.trim()).trim().to_string();
-        if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-            value = value[1..value.len() - 1].to_string();
-        }
-        if value.is_empty() {
-            continue;
-        }
-
-        match key {
-            "node" => pins.node = Some(value),
-            "bun" => pins.bun = Some(value),
-            _ => {}
-        }
-    }
-
-    pins
-}
-
-fn strip_inline_comment(value: &str) -> String {
-    let mut in_quotes = false;
-    for (idx, ch) in value.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return value[..idx].to_string(),
-            _ => {}
-        }
-    }
-    value.to_string()
-}
-
 fn node_engine_requirement(workspace: &Path) -> Option<String> {
     let data = std::fs::read(workspace.join("package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_slice(&data).ok()?;
@@ -571,7 +516,7 @@ fn resolve_latest_bun_version(requirement: &str) -> Result<String, String> {
 }
 
 fn fetch_node_releases() -> Result<Vec<NodeRelease>, String> {
-    let output = run_host_command("curl", &["-fsSL", NODE_INDEX_URL], None)?;
+    let output = fetch(NODE_INDEX_URL)?;
     let json: serde_json::Value =
         serde_json::from_slice(&output).map_err(|error| error.to_string())?;
     let array = json
@@ -593,16 +538,7 @@ fn fetch_node_releases() -> Result<Vec<NodeRelease>, String> {
 }
 
 fn fetch_bun_releases() -> Result<Vec<BunRelease>, String> {
-    let output = run_host_command(
-        "curl",
-        &[
-            "-fsSL",
-            "-H",
-            "Accept: application/vnd.github+json",
-            BUN_RELEASES_URL,
-        ],
-        None,
-    )?;
+    let output = fetch(BUN_RELEASES_URL)?;
     let json: serde_json::Value =
         serde_json::from_slice(&output).map_err(|error| error.to_string())?;
     let array = json
@@ -674,61 +610,74 @@ fn select_latest_bun_version(requirement: &str, releases: &[BunRelease]) -> Opti
 }
 
 fn download_node(runtime: &ResolvedRuntime, tools_dir: &Path) -> Result<(), String> {
-    let archive_name = format!("node-v{}-{NODE_PLATFORM_SUFFIX}", runtime.version);
-    let url = format!(
-        "https://nodejs.org/dist/v{}/{}.tar.xz",
-        runtime.version, archive_name
-    );
-    let temp_dir = create_temp_dir(tools_dir, "node")?;
-    let archive_path = temp_dir.join(format!("{archive_name}.tar.xz"));
-    run_host_command(
-        "curl",
-        &["-fsSL", "-o", archive_path.to_string_lossy().as_ref(), &url],
-        None,
-    )?;
-    run_host_command(
-        "tar",
-        &[
-            "xf",
-            archive_path.to_string_lossy().as_ref(),
-            "-C",
-            temp_dir.to_string_lossy().as_ref(),
-        ],
-        None,
-    )?;
-    let extracted = temp_dir.join(&archive_name);
-    finalize_runtime_install(extracted, tools_dir.join(&runtime.dir_name), &temp_dir)
+    let name = format!("node-v{}-{NODE_PLATFORM_SUFFIX}", runtime.version);
+    let release_url = format!("https://nodejs.org/dist/v{}", runtime.version);
+    with_temp_dir(tools_dir, "node", |temp_dir| {
+        let archive = download_release_archive(&release_url, &format!("{name}.tar.xz"), temp_dir)?;
+        run_host_command(
+            "tar",
+            &[
+                "xf",
+                &archive.to_string_lossy(),
+                "-C",
+                &temp_dir.to_string_lossy(),
+            ],
+        )?;
+        install_runtime(&temp_dir.join(&name), &tools_dir.join(&runtime.dir_name))
+    })
 }
 
 fn download_bun(runtime: &ResolvedRuntime, tools_dir: &Path) -> Result<(), String> {
-    let archive_name = format!("bun-{BUN_PLATFORM_SUFFIX}");
-    let url = format!(
-        "https://github.com/oven-sh/bun/releases/download/bun-v{}/{}.zip",
-        runtime.version, archive_name
+    let name = format!("bun-{BUN_PLATFORM_SUFFIX}");
+    let release_url = format!(
+        "https://github.com/oven-sh/bun/releases/download/bun-v{}",
+        runtime.version
     );
-    let temp_dir = create_temp_dir(tools_dir, "bun")?;
-    let archive_path = temp_dir.join(format!("{archive_name}.zip"));
-    run_host_command(
-        "curl",
-        &["-fsSL", "-o", archive_path.to_string_lossy().as_ref(), &url],
-        None,
-    )?;
-    run_host_command(
-        "unzip",
-        &[
-            "-q",
-            archive_path.to_string_lossy().as_ref(),
-            "-d",
-            temp_dir.to_string_lossy().as_ref(),
-        ],
-        None,
-    )?;
-    let extracted = temp_dir.join(&archive_name);
-    let bunx = extracted.join("bunx");
-    if extracted.join("bun").exists() && !bunx.exists() {
-        std::os::unix::fs::symlink("bun", &bunx).map_err(|error| error.to_string())?;
-    }
-    finalize_runtime_install(extracted, tools_dir.join(&runtime.dir_name), &temp_dir)
+    with_temp_dir(tools_dir, "bun", |temp_dir| {
+        let archive = download_release_archive(&release_url, &format!("{name}.zip"), temp_dir)?;
+        run_host_command(
+            "unzip",
+            &[
+                "-q",
+                &archive.to_string_lossy(),
+                "-d",
+                &temp_dir.to_string_lossy(),
+            ],
+        )?;
+        let extracted = temp_dir.join(&name);
+        let bunx = extracted.join("bunx");
+        if extracted.join("bun").exists() && !bunx.exists() {
+            std::os::unix::fs::symlink("bun", &bunx).map_err(|error| error.to_string())?;
+        }
+        install_runtime(&extracted, &tools_dir.join(&runtime.dir_name))
+    })
+}
+
+/// Download `file_name` of a release into `directory`, checked against the
+/// `SHASUMS256.txt` that Node.js and Bun publish next to their archives.
+fn download_release_archive(
+    release_url: &str,
+    file_name: &str,
+    directory: &Path,
+) -> Result<PathBuf, String> {
+    let checksums = fetch_text(&format!("{release_url}/SHASUMS256.txt"))?;
+    let expected = checksum_for(&checksums, file_name)?;
+    let archive = directory.join(file_name);
+    download_verified(&format!("{release_url}/{file_name}"), &archive, &expected)?;
+    Ok(archive)
+}
+
+/// Run `operation` with a scratch directory inside `parent` that is removed
+/// again whether or not it succeeds.
+fn with_temp_dir(
+    parent: &Path,
+    name: &str,
+    operation: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let temp_dir = create_temp_dir(parent, name)?;
+    let result = operation(&temp_dir);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
 }
 
 fn create_temp_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
@@ -745,44 +694,11 @@ fn create_temp_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn finalize_runtime_install(
-    extracted: PathBuf,
-    destination: PathBuf,
-    temp_dir: &Path,
-) -> Result<(), String> {
+fn install_runtime(extracted: &Path, destination: &Path) -> Result<(), String> {
     if destination.exists() {
-        let _ = std::fs::remove_dir_all(temp_dir);
         return Ok(());
     }
-    std::fs::rename(&extracted, &destination).map_err(|error| error.to_string())?;
-    let _ = std::fs::remove_dir_all(temp_dir);
-    Ok(())
-}
-
-fn run_host_command(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(program);
-    command.args(args);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    let output = command.output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("required host tool {program:?} was not found in PATH")
-        } else {
-            format!("failed to start {program:?}: {error}")
-        }
-    })?;
-
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            Err(format!("{program:?} exited with status {}", output.status))
-        } else {
-            Err(format!("{program:?} failed: {stderr}"))
-        }
-    }
+    std::fs::rename(extracted, destination).map_err(|error| error.to_string())
 }
 
 fn host_runtime_entry_exists(base: PathBuf, relative: &str) -> bool {
@@ -1009,20 +925,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_runtime_pins_from_fend_toml() {
-        let temp = TempDir::new("pins");
-        std::fs::write(
-            temp.path.join(".fend.toml"),
-            "[runtime]\nnode = \"22\"\nbun = \"1.2\"\n",
-        )
-        .unwrap();
-
-        let pins = load_runtime_pins(&temp.path);
-        assert_eq!(pins.node.as_deref(), Some("22"));
-        assert_eq!(pins.bun.as_deref(), Some("1.2"));
-    }
-
-    #[test]
     fn reads_package_json_engine_requirement() {
         let temp = TempDir::new("package-json");
         std::fs::write(
@@ -1120,16 +1022,16 @@ mod tests {
         std::fs::create_dir_all(&corepack_dir).unwrap();
         std::fs::write(node_dir.join("node"), b"").unwrap();
         std::fs::write(corepack_dir.join("corepack.js"), b"").unwrap();
-        std::fs::write(
-            temp.path.join(".fend.toml"),
-            "[runtime]\nnode = \"22.11.0\"\n",
-        )
-        .unwrap();
+        let project = ProjectConfig {
+            node: Some("22.11.0".to_string()),
+            ..ProjectConfig::default()
+        };
 
         let prepared = prepare_guest_command(
             &["pnpm".to_string(), "install".to_string()],
             &temp.path,
             &temp.path.join("tools"),
+            &project,
         )
         .unwrap();
 
@@ -1162,16 +1064,16 @@ mod tests {
         std::fs::create_dir_all(&npm_dir).unwrap();
         std::fs::write(node_dir.join("node"), b"").unwrap();
         std::fs::write(npm_dir.join("npm-cli.js"), b"").unwrap();
-        std::fs::write(
-            temp.path.join(".fend.toml"),
-            "[runtime]\nnode = \"22.11.0\"\n",
-        )
-        .unwrap();
+        let project = ProjectConfig {
+            node: Some("22.11.0".to_string()),
+            ..ProjectConfig::default()
+        };
 
         let prepared = prepare_guest_command(
             &["npm".to_string(), "install".to_string()],
             &temp.path,
             &temp.path.join("tools"),
+            &project,
         )
         .unwrap();
 
@@ -1191,12 +1093,16 @@ mod tests {
         let bun_dir = temp.path.join("tools").join("bun-1.2.0-linux-x64");
         std::fs::create_dir_all(&bun_dir).unwrap();
         std::fs::write(bun_dir.join("bun"), b"").unwrap();
-        std::fs::write(temp.path.join(".fend.toml"), "[runtime]\nbun = \"1.2.0\"\n").unwrap();
+        let project = ProjectConfig {
+            bun: Some("1.2.0".to_string()),
+            ..ProjectConfig::default()
+        };
 
         let prepared = prepare_guest_command(
             &["bunx".to_string(), "cowsay".to_string()],
             &temp.path,
             &temp.path.join("tools"),
+            &project,
         )
         .unwrap();
 
@@ -1215,6 +1121,19 @@ mod tests {
                 .map(String::as_str),
             Some("/opt/tools/bun-1.2.0-linux-x64")
         );
+    }
+
+    #[test]
+    fn failed_installs_leave_nothing_behind() {
+        let temp = TempDir::new("failed-install");
+
+        let result = with_temp_dir(&temp.path, "node", |dir| {
+            std::fs::write(dir.join("archive"), b"").unwrap();
+            Err("checksum mismatch".to_string())
+        });
+
+        assert_eq!(result.unwrap_err(), "checksum mismatch");
+        assert_eq!(std::fs::read_dir(&temp.path).unwrap().count(), 0);
     }
 
     struct TempDir {
