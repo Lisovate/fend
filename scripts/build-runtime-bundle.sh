@@ -429,7 +429,7 @@ INITRD_SHA="$(sha256sum "$INITRD_PATH" | cut -d' ' -f1)"
 ROOTFS_SHA="$(sha256sum "$ROOTFS_PATH" | cut -d' ' -f1)"
 FENDD_SHA="$(sha256sum "$FENDD_BIN" | cut -d' ' -f1)"
 
-# Keep schema_version in step with schemaVersion in write-runtime-manifest.sh:
+# Keep schema_version in step with SCHEMA_VERSION in write-runtime-manifest.sh:
 # fend rejects bundles with a newer schema than its own.
 MANIFEST_PATH="$STAGE_DIR/manifest.json"
 jq -n \

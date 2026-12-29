@@ -52,6 +52,14 @@ if [ ! -x "${FEND_BIN}" ]; then
     exit 1
 fi
 
+PLATFORM_ROOT="${INSTALL_PREFIX}/lib/node_modules/@fendsh/cli-linux-x64"
+for binary in bin/fend bin/fend-daemon libexec/fendd; do
+    if [ ! -x "${PLATFORM_ROOT}/${binary}" ]; then
+        echo "fend: installed platform package is missing ${binary}" >&2
+        exit 1
+    fi
+done
+
 echo "fend: installed wrapper"
 echo "  prefix   ${INSTALL_PREFIX}"
 echo "  binary   ${FEND_BIN}"

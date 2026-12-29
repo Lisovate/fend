@@ -1,5 +1,7 @@
 mod auth;
+mod ca_cert;
 mod connection;
+mod egress_proxy;
 mod port_forward;
 mod port_monitor;
 mod process;
@@ -20,7 +22,8 @@ mod network_monitor;
 #[cfg(not(target_os = "linux"))]
 mod init {
     pub fn initialize() -> std::io::Result<()> {
-        crate::auth::initialize()
+        crate::auth::initialize()?;
+        crate::egress_proxy::configure(Default::default())
     }
     pub fn halt() -> ! {
         std::process::exit(1)
@@ -47,6 +50,7 @@ fn run() -> std::io::Result<std::convert::Infallible> {
     let listener = server::bind()?;
     eprintln!("fendd: listening on vsock port {}", protocol::VSOCK_PORT);
 
+    egress_proxy::start()?;
     port_monitor::start();
     port_forward::start();
     network_monitor::start();

@@ -167,7 +167,7 @@ cpus = 2
 memory = "2GB"
 
 [network]
-mode = "on"                         # on | off
+mode = "proxy"                      # proxy | off
 
 [watch]
 mode = "auto"                       # auto | native | polling | mirror

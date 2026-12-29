@@ -1,1 +1,12 @@
 * @Lisovate
+
+# Host workspace
+/Cargo.toml @Lisovate
+/Cargo.lock @Lisovate
+/crates/ @Lisovate
+
+# Guest agent
+/fendd/ @Lisovate
+
+# macOS Virtualization.framework helper
+/macos/fend-vz-helper/ @Lisovate

@@ -8,7 +8,7 @@ const AF_VSOCK: libc::c_int = 40;
 /// Bind to any CID (the VM's own CID).
 const VMADDR_CID_ANY: u32 = 0xFFFFFFFF;
 
-/// The only peer allowed to talk to fendd.
+/// The only peer fendd accepts connections from or connects to.
 const VMADDR_CID_HOST: u32 = 2;
 
 #[repr(C)]
@@ -22,12 +22,12 @@ struct SockaddrVm {
 }
 
 impl SockaddrVm {
-    fn any_cid(port: u32) -> Self {
+    fn new(cid: u32, port: u32) -> Self {
         SockaddrVm {
             svm_family: AF_VSOCK as libc::sa_family_t,
             svm_reserved1: 0,
             svm_port: port,
-            svm_cid: VMADDR_CID_ANY,
+            svm_cid: cid,
             svm_flags: 0,
             svm_zero: [0; 3],
         }
@@ -45,7 +45,7 @@ pub struct VsockListener {
 impl VsockListener {
     pub fn bind(port: u32) -> io::Result<Self> {
         let fd = open_socket()?;
-        let addr = SockaddrVm::any_cid(port);
+        let addr = SockaddrVm::new(VMADDR_CID_ANY, port);
 
         let ret = unsafe {
             libc::bind(
@@ -72,7 +72,7 @@ impl VsockListener {
     /// process connecting over vsock loopback can't trigger accept back-off.
     pub fn accept(&self) -> io::Result<VsockStream> {
         loop {
-            let mut peer_addr = SockaddrVm::any_cid(0);
+            let mut peer_addr = SockaddrVm::new(VMADDR_CID_ANY, 0);
             let mut len = SOCKADDR_VM_LEN;
             let fd = accept_cloexec(&self.fd, &mut peer_addr, &mut len)?;
             if is_host_peer(&peer_addr, len) {
@@ -161,9 +161,26 @@ pub struct VsockStream {
 }
 
 impl VsockStream {
+    /// Connect to a vsock port on the host. The kernel bounds the attempt with
+    /// its own connect timeout (2 seconds by default).
+    pub fn connect_host(port: u32) -> io::Result<Self> {
+        let fd = open_socket()?;
+        let addr = SockaddrVm::new(VMADDR_CID_HOST, port);
+        let ret = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                &addr as *const SockaddrVm as *const libc::sockaddr,
+                SOCKADDR_VM_LEN,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(VsockStream { fd })
+    }
+
     pub fn try_clone(&self) -> io::Result<Self> {
-        let fd =
-            owned_fd(unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
+        let fd = owned_fd(unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
         Ok(VsockStream { fd })
     }
 
@@ -267,10 +284,7 @@ mod tests {
 
     #[test]
     fn only_host_cid_is_accepted() {
-        let peer = |cid| SockaddrVm {
-            svm_cid: cid,
-            ..SockaddrVm::any_cid(1024)
-        };
+        let peer = |cid| SockaddrVm::new(cid, 1024);
 
         assert!(is_host_peer(&peer(VMADDR_CID_HOST), SOCKADDR_VM_LEN));
         for cid in [0, 1, 3, 42, VMADDR_CID_ANY] {

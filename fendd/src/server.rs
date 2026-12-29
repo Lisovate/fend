@@ -1,6 +1,7 @@
 use crate::connection;
 use crate::protocol::VSOCK_PORT;
 use crate::vsock::{VsockListener, VsockStream};
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -42,14 +43,14 @@ impl Drop for ConnectionGuard {
     }
 }
 
-pub fn bind() -> std::io::Result<VsockListener> {
+pub fn bind() -> io::Result<VsockListener> {
     VsockListener::bind(VSOCK_PORT)
 }
 
 /// Serve command connections forever.
 pub fn run(listener: VsockListener) -> ! {
     serve(
-        &listener,
+        || listener.accept(),
         "command",
         &COMMAND_CONNECTIONS,
         |conn, _guard| connection::handle(conn),
@@ -68,7 +69,7 @@ pub fn start_background<H>(
     std::thread::spawn(move || match VsockListener::bind(port) {
         Ok(listener) => {
             eprintln!("fendd: {} listening on vsock port {}", name, port);
-            serve(&listener, name, limit, handler)
+            serve(|| listener.accept(), name, limit, handler)
         }
         Err(e) => eprintln!("fendd: {} bind failed: {}", name, e),
     });
@@ -76,17 +77,18 @@ pub fn start_background<H>(
 
 /// Accept connections forever, handling each on its own thread. Connections
 /// over the limit are closed immediately.
-fn serve<H>(
-    listener: &VsockListener,
+pub fn serve<C, H>(
+    accept: impl Fn() -> io::Result<C>,
     name: &'static str,
     limit: &'static ConnectionLimit,
     handler: H,
 ) -> !
 where
-    H: Fn(VsockStream, ConnectionGuard) + Clone + Send + 'static,
+    C: Send + 'static,
+    H: Fn(C, ConnectionGuard) + Clone + Send + 'static,
 {
     loop {
-        let conn = match listener.accept() {
+        let conn = match accept() {
             Ok(conn) => conn,
             Err(e) => {
                 eprintln!("fendd: {} accept error: {}", name, e);

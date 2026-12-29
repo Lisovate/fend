@@ -18,6 +18,14 @@ updates:
   # repo root, so Dependabot needs to watch `/` rather than a nonexistent
   # `/bin/package.json`.
 
+  # The host workspace (crates/). fendd is not a member of it.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps):"
+
   - package-ecosystem: cargo
     directory: /fendd
     schedule:
@@ -25,15 +33,8 @@ updates:
     commit-message:
       prefix: "chore(deps):"
 
-  - package-ecosystem: cargo
-    directory: /linux
-    schedule:
-      interval: weekly
-    commit-message:
-      prefix: "chore(deps):"
-
   - package-ecosystem: swift
-    directory: /swift
+    directory: /macos/fend-vz-helper
     schedule:
       interval: weekly
     commit-message:

@@ -18,10 +18,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The host workspace and fendd. CodeQL reads Rust without a build.
+          - language: rust
+            os: ubuntu-latest
+            build-mode: none
+          # macos/fend-vz-helper
           - language: swift
             os: macos-15
+            build-mode: manual
           - language: javascript-typescript
             os: ubuntu-latest
+            build-mode: none
 
     steps:
       - name: Checkout
@@ -31,10 +38,11 @@ jobs:
         uses: github/codeql-action/init@9e0d7b8d25671d64c341c19c0152d693099fb5ba # v4.35.5
         with:
           languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
 
-      - name: Build Swift package
+      - name: Build fend-vz-helper
         if: matrix.language == 'swift'
-        run: swift build --package-path swift
+        run: swift build --package-path macos/fend-vz-helper
 
       - name: Analyze
         uses: github/codeql-action/analyze@9e0d7b8d25671d64c341c19c0152d693099fb5ba # v4.35.5

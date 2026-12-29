@@ -1,0 +1,12 @@
+[package]
+name = "fend-daemon"
+version = "0.1.0-alpha.2"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "fend-daemon"
+path = "src/main.rs"
+
+[dependencies]
+fend-core = { path = "../fend-core" }

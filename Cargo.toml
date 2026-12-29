@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["crates/fend-core", "crates/fend-audit", "crates/fend-daemon", "crates/fend-cli"]
+exclude = ["fendd"]

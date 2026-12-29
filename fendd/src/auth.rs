@@ -27,7 +27,7 @@ const AUTH_DEVICE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Read timeout while a peer has not finished its handshake.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-type Token = [u8; TOKEN_LEN];
+pub type Token = [u8; TOKEN_LEN];
 
 static BOOT_TOKEN: OnceLock<Token> = OnceLock::new();
 
@@ -98,15 +98,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Require an Auth frame carrying the boot token.
 pub fn verify_framed_auth(stream: &mut VsockStream) -> io::Result<()> {
-    verify_framed(stream, boot_token()?)
+    verify_framed(stream, expected_token()?)
 }
 
 /// Require a raw `<token><big-endian u16 port>` header and return the port.
 pub fn verify_raw_auth(stream: &mut VsockStream) -> io::Result<u16> {
-    verify_raw(stream, boot_token()?)
+    verify_raw(stream, expected_token()?)
 }
 
-fn boot_token() -> io::Result<&'static Token> {
+/// The boot token. Booting without auth is refused, so a missing token is always
+/// an error and callers must not continue unauthenticated.
+pub fn expected_token() -> io::Result<&'static Token> {
     BOOT_TOKEN.get().ok_or_else(denied)
 }
 
@@ -230,6 +232,7 @@ mod tests {
             auth_frame(MessageType::Auth, OTHER),
             auth_frame(MessageType::Auth, b""),
             auth_frame(MessageType::Ready, TOKEN),
+            auth_frame(MessageType::InstallCaCert, TOKEN),
         ] {
             let error = verify_framed(&mut frame, TOKEN).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

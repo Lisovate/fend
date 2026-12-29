@@ -22,6 +22,7 @@ pub enum MessageType {
     InputData = 7,
     WindowSize = 8,
     NetworkEvent = 9,
+    InstallCaCert = 10,
     Auth = 15,
 }
 
@@ -37,6 +38,7 @@ impl MessageType {
             7 => Some(Self::InputData),
             8 => Some(Self::WindowSize),
             9 => Some(Self::NetworkEvent),
+            10 => Some(Self::InstallCaCert),
             15 => Some(Self::Auth),
             _ => None,
         }
@@ -50,6 +52,12 @@ impl MessageType {
 #[derive(Deserialize)]
 pub struct AuthMsg {
     pub token: String,
+}
+
+/// Extra CA certificate that commands should trust. Answered with `Ready`.
+#[derive(Debug, Deserialize)]
+pub struct InstallCaCertMsg {
+    pub pem: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,13 +316,14 @@ mod tests {
         assert_eq!(MessageType::from_u8(7), Some(MessageType::InputData));
         assert_eq!(MessageType::from_u8(8), Some(MessageType::WindowSize));
         assert_eq!(MessageType::from_u8(9), Some(MessageType::NetworkEvent));
+        assert_eq!(MessageType::from_u8(10), Some(MessageType::InstallCaCert));
         assert_eq!(MessageType::from_u8(15), Some(MessageType::Auth));
     }
 
     #[test]
     fn test_message_type_from_u8_invalid() {
         assert_eq!(MessageType::from_u8(0), None);
-        assert_eq!(MessageType::from_u8(10), None);
+        assert_eq!(MessageType::from_u8(11), None);
         assert_eq!(MessageType::from_u8(14), None);
         assert_eq!(MessageType::from_u8(16), None);
         assert_eq!(MessageType::from_u8(255), None);
@@ -334,7 +343,7 @@ mod tests {
 
     #[test]
     fn test_frame_roundtrip_all_types() {
-        for type_val in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 15] {
+        for type_val in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15] {
             let msg_type = MessageType::from_u8(type_val).unwrap();
             let payload = b"test payload";
 

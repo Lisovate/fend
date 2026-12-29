@@ -1,3 +1,5 @@
+use crate::ca_cert::{self, CaFiles};
+use crate::egress_proxy;
 use crate::protocol::*;
 use crate::reaper::{self, TrackedChild};
 use crate::vsock::{set_cloexec, VsockStream};
@@ -165,23 +167,19 @@ fn open_pty() -> io::Result<(File, OwnedFd)> {
 }
 
 /// Command with environment, working directory and privilege drop applied.
+///
+/// Network access is decided by the host, which gives the VM no network card
+/// and no egress proxy in mode "off". Commands always share the VM's network
+/// namespace, so that servers on its loopback interface stay reachable.
 fn sandboxed_command(cmd: &ExecuteCommand) -> Command {
     let (uid, gid) = resolve_command_identity(&cmd.cwd);
-    let env = build_env(cmd);
-    let network_off = env
-        .get("FEND_NETWORK_MODE")
-        .is_some_and(|mode| mode == "off");
 
     let mut command = Command::new(&cmd.cmd);
-    command.args(&cmd.args).envs(&env).current_dir(&cmd.cwd);
-    unsafe {
-        command.pre_exec(move || {
-            if network_off {
-                isolate_network()?;
-            }
-            drop_root(uid, gid)
-        });
-    }
+    command
+        .args(&cmd.args)
+        .envs(build_env(cmd))
+        .current_dir(&cmd.cwd);
+    unsafe { command.pre_exec(move || drop_root(uid, gid)) };
     command
 }
 
@@ -316,19 +314,6 @@ fn unprivileged_identity(uid: u32, gid: u32) -> (u32, u32) {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn isolate_network() -> io::Result<()> {
-    if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn isolate_network() -> io::Result<()> {
-    Ok(())
-}
-
 fn build_env(cmd: &ExecuteCommand) -> HashMap<String, String> {
     let mut env = cmd.env.clone();
     let mut path_entries = Vec::new();
@@ -354,7 +339,45 @@ fn build_env(cmd: &ExecuteCommand) -> HashMap<String, String> {
         env.entry("TERM".to_string())
             .or_insert_with(|| "xterm-256color".to_string());
     }
+    if let Some(url) = egress_proxy::proxy_url() {
+        add_proxy_env(&mut env, &url);
+    }
+    if let Some(files) = ca_cert::installed() {
+        add_ca_env(&mut env, &files);
+    }
     env
+}
+
+/// Route HTTP clients through the egress proxy unless configured otherwise.
+/// Checks each upper/lower case pair together so an explicit override in one
+/// case (e.g. `HTTPS_PROXY=...` or `http_proxy=""`) is not shadowed by an
+/// auto-injected opposite-case default.
+fn add_proxy_env(env: &mut HashMap<String, String>, url: &str) {
+    const NO_PROXY_DEFAULT: &str = "localhost,127.0.0.1,::1";
+    for (upper, lower, default_val) in [
+        ("HTTP_PROXY", "http_proxy", url),
+        ("HTTPS_PROXY", "https_proxy", url),
+        ("NO_PROXY", "no_proxy", NO_PROXY_DEFAULT),
+    ] {
+        if !env.contains_key(upper) && !env.contains_key(lower) {
+            env.insert(upper.to_string(), default_val.to_string());
+            env.insert(lower.to_string(), default_val.to_string());
+        }
+    }
+}
+
+/// Make common TLS clients trust the extra CA unless configured otherwise.
+fn add_ca_env(env: &mut HashMap<String, String>, files: &CaFiles) {
+    for (key, path) in [
+        ("SSL_CERT_FILE", &files.bundle),
+        ("REQUESTS_CA_BUNDLE", &files.bundle),
+        ("CURL_CA_BUNDLE", &files.bundle),
+        // Node adds this file to its built-in CAs.
+        ("NODE_EXTRA_CA_CERTS", &files.extra),
+    ] {
+        env.entry(key.to_string())
+            .or_insert_with(|| path.display().to_string());
+    }
 }
 
 /// Forward output to the host until end-of-stream. Once `exited` hangs up, only
@@ -516,6 +539,20 @@ mod tests {
         assert_eq!(result, ("out\n".to_string(), "err\n".to_string(), 7));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_network_off_keeps_the_shared_loopback() {
+        let own_namespace = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let mut cmd = shell(false, "readlink /proc/self/ns/net");
+        cmd.env
+            .insert("FEND_NETWORK_MODE".to_string(), "off".to_string());
+
+        let (stdout, stderr, code) = run(&cmd);
+
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout.trim_end(), own_namespace.to_str().unwrap());
+    }
+
     #[test]
     fn test_large_output_is_complete() {
         let (stdout, _, code) = run(&shell(false, "head -c 3000000 /dev/zero | tr '\\0' x"));
@@ -579,7 +616,8 @@ mod tests {
 
     #[test]
     fn test_pty_command_has_terminal_and_accepts_input() {
-        let (running, mut host) = start(&shell(true, "test -t 0 && test -t 2 && read x; echo =$x="));
+        let (running, mut host) =
+            start(&shell(true, "test -t 0 && test -t 2 && read x; echo =$x="));
         let mut running = running.unwrap();
         let terminal = running.terminal.as_mut().unwrap();
         terminal.write_all(b"hello\n").unwrap();
@@ -670,6 +708,89 @@ mod tests {
     fn test_build_env_preserves_explicit_npm_cache() {
         let env = build_env(&command(false, &[("NPM_CONFIG_CACHE", "/tmp/npm-cache")]));
         assert_eq!(env.get("NPM_CONFIG_CACHE").unwrap(), "/tmp/npm-cache");
+    }
+
+    fn env_of<const N: usize>(entries: [(&str, &str); N]) -> HashMap<String, String> {
+        entries
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .into()
+    }
+
+    #[test]
+    fn test_proxy_env_defaults_do_not_override_explicit_values() {
+        const URL: &str = "http://127.0.0.1:18080";
+        const NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+        let mut env = HashMap::new();
+        add_proxy_env(&mut env, URL);
+        assert_eq!(
+            env,
+            env_of([
+                ("HTTP_PROXY", URL),
+                ("HTTPS_PROXY", URL),
+                ("http_proxy", URL),
+                ("https_proxy", URL),
+                ("NO_PROXY", NO_PROXY),
+                ("no_proxy", NO_PROXY),
+            ])
+        );
+
+        // An empty value is explicit too: it disables the proxy, and setting
+        // either case prevents injecting the opposite case.
+        let mut env = env_of([
+            ("HTTPS_PROXY", "http://127.0.0.1:9000"),
+            ("http_proxy", ""),
+            ("NO_PROXY", "example.com"),
+        ]);
+        add_proxy_env(&mut env, URL);
+        assert_eq!(
+            env,
+            env_of([
+                ("HTTPS_PROXY", "http://127.0.0.1:9000"),
+                ("http_proxy", ""),
+                ("NO_PROXY", "example.com"),
+            ])
+        );
+
+        // Unset pairs still receive both upper and lower defaults.
+        let mut env = env_of([("HTTPS_PROXY", "http://127.0.0.1:9000")]);
+        add_proxy_env(&mut env, URL);
+        assert_eq!(
+            env,
+            env_of([
+                ("HTTP_PROXY", URL),
+                ("http_proxy", URL),
+                ("HTTPS_PROXY", "http://127.0.0.1:9000"),
+                ("NO_PROXY", NO_PROXY),
+                ("no_proxy", NO_PROXY),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_ca_env_defaults_do_not_override_explicit_values() {
+        let files = CaFiles {
+            extra: "/etc/fend/extra-ca.pem".into(),
+            bundle: "/etc/fend/ca-bundle.pem".into(),
+        };
+        let mut env = env_of([("CURL_CA_BUNDLE", "/custom.pem")]);
+        add_ca_env(&mut env, &files);
+        assert_eq!(
+            env,
+            env_of([
+                ("SSL_CERT_FILE", "/etc/fend/ca-bundle.pem"),
+                ("REQUESTS_CA_BUNDLE", "/etc/fend/ca-bundle.pem"),
+                ("CURL_CA_BUNDLE", "/custom.pem"),
+                ("NODE_EXTRA_CA_CERTS", "/etc/fend/extra-ca.pem"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_build_env_has_no_proxy_unless_enabled() {
+        let env = build_env(&command(false, &[]));
+        assert!(!env.contains_key("HTTP_PROXY"));
+        assert!(!env.contains_key("no_proxy"));
     }
 
     #[test]

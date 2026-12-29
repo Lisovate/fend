@@ -9,15 +9,17 @@ which runs these jobs in order:
    (kernel + initrd + ext4 rootfs image) on an `ubuntu-24.04-arm` runner.
    Build provenance is attested via `actions/attest-build-provenance`, so
    anyone can check the bundle with `gh attestation verify`.
-   `build-linux-x64` builds the Linux x64 musl binaries alongside it.
-3. `build-darwin-arm64` builds the signed + notarized macOS arm64 binary.
-   It first writes the bundle's URL and SHA256 into a generated
-   `RuntimeManifest.swift`, so the binary knows which bundle to download on
-   first run and how to verify it.
+3. `build-linux-x64` builds the Linux x64 musl binaries, and
+   `build-darwin-arm64` the signed + notarized macOS arm64 ones. Both first
+   write the bundle's URL and SHA256 into a generated `runtime_manifest.rs`,
+   so `fend` knows which bundle to download on first run and how to verify
+   it. On macOS only `fend-vz-helper` is signed with the virtualization
+   entitlement.
 4. `github-release` creates the GitHub release with these assets:
    - `fend-runtime-darwin-arm64-v<version>.tar.xz`, its `.sha256`, and
      `manifest.json`
-   - `fend-darwin-arm64-v<version>.tar.gz` (`fend`)
+   - `fend-darwin-arm64-v<version>.tar.gz` (`fend`, `fend-daemon`,
+     `fend-vz-helper`)
    - `fend-linux-x64-v<version>.tar.gz` (`fend`, `fend-daemon`, `fendd`)
    - `SHA256SUMS` for the two binary archives
 5. `publish-npm` downloads the bundle from its public URL, checks its
@@ -108,9 +110,9 @@ Set this up once per package on npmjs.com, under the package's
 ```bash
 ./scripts/check-versions.sh                # every version source matches root package.json
 bash scripts/test-write-runtime-manifest.sh
-swift test --package-path swift
-cargo test --manifest-path fendd/Cargo.toml
-cargo test --manifest-path linux/Cargo.toml
+cargo test --locked
+cargo test --locked --manifest-path fendd/Cargo.toml
+swift test --package-path macos/fend-vz-helper   # macOS only
 ```
 
 - On Linux you can stage a real npm payload locally:
@@ -140,16 +142,17 @@ guard — it fails the PR if any drift:
 - `package-lock.json` (same fields)
 - `packages/cli-darwin-arm64/package.json`
 - `packages/cli-linux-x64/package.json`
-- `linux/Cargo.toml` (and `linux/Cargo.lock` regenerates via `cargo check`)
-- `swift/Sources/FendCLI/Fend.swift` (the hardcoded `version:` argument)
+- `crates/fend-core/Cargo.toml`, `crates/fend-audit/Cargo.toml`,
+  `crates/fend-daemon/Cargo.toml` and `crates/fend-cli/Cargo.toml` (and
+  `Cargo.lock` regenerates via `cargo check`)
 - `README.md` (the `fend --version` sample comment)
 
-Leave `swift/Sources/FendCommon/RuntimeManifest.swift` alone. It stays at
+Leave `crates/fend-core/src/runtime_manifest.rs` alone. It stays at
 the `dev` placeholder, and the workflow generates the real one.
 
 ## Changing the runtime bundle format
 
-`schema_version` in `scripts/build-runtime-bundle.sh` and `schemaVersion` in
+`schema_version` in `scripts/build-runtime-bundle.sh` and `SCHEMA_VERSION` in
 `scripts/write-runtime-manifest.sh` must match. `fend` refuses a bundle with
 a newer schema than its own. Bump both when an older `fend` could not use
 the new bundle:
@@ -184,7 +187,7 @@ clean checkout of the tag. Keep the same order as the workflow.
 bash scripts/build-runtime-bundle.sh --version <version> --output-dir out
 ```
 
-2. On Apple Silicon, bake the bundle's SHA256 into the binary, build it,
+2. On Apple Silicon, bake the bundle's SHA256 into the binaries, build them,
    then restore the placeholder:
 
 ```bash
@@ -193,9 +196,9 @@ bash scripts/write-runtime-manifest.sh \
     --version <version> \
     --bundle "$BUNDLE" \
     --sha256 "$(awk '{print $1}' "out/$BUNDLE.sha256")" \
-    --output swift/Sources/FendCommon/RuntimeManifest.swift
+    --output crates/fend-core/src/runtime_manifest.rs
 ./scripts/build-binary.sh                  # signed + notarized macOS arm64
-git checkout -- swift/Sources/FendCommon/RuntimeManifest.swift
+git checkout -- crates/fend-core/src/runtime_manifest.rs
 ```
 
    Skipping the manifest step produces a `dev` binary that refuses to

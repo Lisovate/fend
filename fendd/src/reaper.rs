@@ -102,14 +102,7 @@ fn reap_loop() {
 fn wait_for_exit() -> bool {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let ret = unsafe {
-            libc::waitid(
-                libc::P_ALL,
-                0,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
+        let ret = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT) };
         if ret == 0 {
             return true;
         }
@@ -323,7 +316,9 @@ mod tests {
     fn exec_failure_is_reported_and_not_tracked() {
         start_for_tests();
         for _ in 0..20 {
-            let error = spawn(Command::new("/nonexistent/fendd-test")).err().unwrap();
+            let error = spawn(Command::new("/nonexistent/fendd-test"))
+                .err()
+                .unwrap();
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
         }
     }

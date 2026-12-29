@@ -1,3 +1,4 @@
+use crate::egress_proxy;
 use crate::protocol::*;
 use crate::server::{self, ConnectionGuard, ConnectionLimit};
 use crate::subscribers::{self, Subscribers, MAX_EVENT_SUBSCRIBERS};
@@ -96,7 +97,9 @@ fn parse_listening_ports(content: &str) -> HashSet<u16> {
     ports
 }
 
-/// Scan /proc/net/tcp and /proc/net/tcp6 for listening ports.
+/// Scan /proc/net/tcp and /proc/net/tcp6 for listening ports. fendd's own
+/// tunnels are left out: the host forwards every reported port, which would
+/// expose the egress proxy to everything running on the host.
 fn scan_listening_ports() -> HashSet<u16> {
     let mut ports = HashSet::new();
     for path in &["/proc/net/tcp", "/proc/net/tcp6"] {
@@ -104,6 +107,7 @@ fn scan_listening_ports() -> HashSet<u16> {
             ports.extend(parse_listening_ports(&content));
         }
     }
+    ports.retain(|&port| !egress_proxy::is_tunnel_port(port));
     ports
 }
 

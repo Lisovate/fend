@@ -29,14 +29,14 @@ if ! rustup target list --installed | grep -qx "${TARGET}"; then
     exit 1
 fi
 
-cargo build --manifest-path linux/Cargo.toml --release --target "${TARGET}" --bin fend --bin fend-daemon
+cargo build --release -p fend-cli -p fend-daemon --target "${TARGET}"
 cargo build --manifest-path fendd/Cargo.toml --release --target "${TARGET}" --bin fendd
 
 PLATFORM_DIR="packages/cli-linux-x64"
 mkdir -p "${PLATFORM_DIR}/bin" "${PLATFORM_DIR}/libexec"
-cp "linux/target/${TARGET}/release/fend" "${PLATFORM_DIR}/bin/fend"
+cp "target/${TARGET}/release/fend" "${PLATFORM_DIR}/bin/fend"
 # fend starts the fend-daemon that sits next to it.
-cp "linux/target/${TARGET}/release/fend-daemon" "${PLATFORM_DIR}/bin/fend-daemon"
+cp "target/${TARGET}/release/fend-daemon" "${PLATFORM_DIR}/bin/fend-daemon"
 cp "fendd/target/${TARGET}/release/fendd" "${PLATFORM_DIR}/libexec/fendd"
 chmod +x "${PLATFORM_DIR}/bin/fend" "${PLATFORM_DIR}/bin/fend-daemon" \
     "${PLATFORM_DIR}/libexec/fendd"

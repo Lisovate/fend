@@ -74,15 +74,24 @@ fi
 case "${PLATFORM}" in
     linux-x64)
         ./scripts/build-linux-binary.sh
+        BINARIES="bin/fend bin/fend-daemon libexec/fendd"
         ;;
     darwin-arm64)
         ./scripts/build-binary.sh
+        BINARIES="bin/fend bin/fend-daemon bin/fend-vz-helper"
         ;;
     *)
         echo "fend: unsupported npm platform package: ${PLATFORM}" >&2
         exit 1
         ;;
 esac
+
+for binary in ${BINARIES}; do
+    if [ ! -x "packages/cli-${PLATFORM}/${binary}" ]; then
+        echo "fend: packages/cli-${PLATFORM}/${binary} was not staged" >&2
+        exit 1
+    fi
+done
 
 if [ -z "${OUTPUT_DIR}" ]; then
     OUTPUT_DIR="/tmp/fend-npm-pack.${PLATFORM}.$$"
@@ -116,6 +125,8 @@ echo ""
 echo "fend: npm tarballs ready"
 echo "  platform ${OUTPUT_DIR}/${PLATFORM_TARBALL}"
 echo "  root     ${OUTPUT_DIR}/${ROOT_TARBALL}"
-echo ""
-echo "  Local install check:"
-echo "    ./scripts/test-linux-npm-package.sh"
+if [ "${PLATFORM}" = "linux-x64" ]; then
+    echo ""
+    echo "  Local install check:"
+    echo "    ./scripts/test-linux-npm-package.sh"
+fi

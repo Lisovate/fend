@@ -44,7 +44,7 @@ fn read_target_port(vsock: &mut VsockStream) -> io::Result<u16> {
 }
 
 /// Relay data in both directions, propagating end-of-stream each way.
-fn relay(mut vsock_read: VsockStream, mut tcp_write: TcpStream) -> io::Result<()> {
+pub fn relay(mut vsock_read: VsockStream, mut tcp_write: TcpStream) -> io::Result<()> {
     let mut vsock_write = vsock_read.try_clone()?;
     let mut tcp_read = tcp_write.try_clone()?;
 

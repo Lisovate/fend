@@ -1,4 +1,5 @@
 use crate::auth;
+use crate::ca_cert;
 use crate::process::{self, RunningCommand};
 use crate::protocol::*;
 use crate::vsock::VsockStream;
@@ -9,7 +10,8 @@ use std::sync::{Arc, Mutex};
 /// Handle a single command connection from the host.
 pub fn handle(mut conn: VsockStream) {
     let cmd = match handshake(&mut conn) {
-        Ok(cmd) => cmd,
+        Ok(Some(cmd)) => cmd,
+        Ok(None) => return,
         Err(e) => {
             eprintln!("fendd: command handshake failed: {}", e);
             return;
@@ -24,7 +26,7 @@ pub fn handle(mut conn: VsockStream) {
         }
     };
 
-    eprintln!("fendd: exec {} {:?} (tty={})", cmd.cmd, cmd.args, cmd.tty);
+    eprintln!("fendd: {}", describe_command(&cmd));
 
     let Some(mut running) = process::spawn(&writer, &cmd) else {
         return;
@@ -37,22 +39,57 @@ pub fn handle(mut conn: VsockStream) {
     running.finish();
 }
 
+/// What the log says about a command. Arguments may contain secrets, so only
+/// their number is given.
+fn describe_command(cmd: &ExecuteCommand) -> String {
+    format!(
+        "exec {:?} ({} args, tty={})",
+        cmd.cmd,
+        cmd.args.len(),
+        cmd.tty
+    )
+}
+
 /// Authenticate the host, announce readiness, and read the command to run.
-fn handshake(conn: &mut VsockStream) -> io::Result<ExecuteCommand> {
+/// `None` means the host only connected to install a CA certificate.
+fn handshake(conn: &mut VsockStream) -> io::Result<Option<ExecuteCommand>> {
     conn.set_read_timeout(Some(auth::HANDSHAKE_TIMEOUT))?;
     auth::verify_framed_auth(conn)?;
     write_frame(conn, MessageType::Ready, b"{}")?;
-
-    let (msg_type, payload) = read_frame(conn)?;
-    if msg_type != MessageType::ExecuteCommand {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("expected ExecuteCommand, got {msg_type:?}"),
-        ));
-    }
-    let cmd = serde_json::from_slice(&payload)?;
+    let cmd = read_command(conn, ca_cert::install)?;
     conn.set_read_timeout(None)?;
     Ok(cmd)
+}
+
+/// Read the command from an authenticated host, installing any CA certificates
+/// sent ahead of it. A rejected certificate ends the connection.
+fn read_command(
+    conn: &mut VsockStream,
+    install_ca: impl Fn(&str) -> io::Result<()>,
+) -> io::Result<Option<ExecuteCommand>> {
+    let mut installed = false;
+    loop {
+        let (msg_type, payload) = match read_frame(conn) {
+            Err(e) if installed && e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            result => result?,
+        };
+        match msg_type {
+            MessageType::ExecuteCommand => return Ok(Some(serde_json::from_slice(&payload)?)),
+            MessageType::InstallCaCert => {
+                let message: InstallCaCertMsg = serde_json::from_slice(&payload)?;
+                install_ca(&message.pem)?;
+                installed = true;
+                eprintln!("fendd: installed extra CA certificate");
+                write_frame(conn, MessageType::Ready, b"{}")?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected ExecuteCommand or InstallCaCert, got {msg_type:?}"),
+                ))
+            }
+        }
+    }
 }
 
 /// Apply input, signals and window changes until the host disconnects.
@@ -118,5 +155,119 @@ fn relay_host_messages(conn: VsockStream, command_id: u64, running: &mut Running
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const EXECUTE: &[u8] = br#"{"id":7,"cmd":"ls","args":[],"env":{},"cwd":"/"}"#;
+    const INSTALL: &[u8] = br#"{"pem":"line1\nline2"}"#;
+
+    /// Feed frames to `read_command`, then close the host's sending side.
+    /// Returns the result, the installed certificates and the replies.
+    fn exchange(
+        frames: &[(MessageType, &[u8])],
+        accept_ca: bool,
+    ) -> (
+        io::Result<Option<ExecuteCommand>>,
+        Vec<String>,
+        Vec<MessageType>,
+    ) {
+        let (mut host, mut guest) = VsockStream::pair();
+        for (msg_type, payload) in frames {
+            write_frame(&mut host, *msg_type, payload).unwrap();
+        }
+        host.shutdown_write().unwrap();
+
+        let installed = RefCell::new(Vec::new());
+        let result = read_command(&mut guest, |pem| {
+            if !accept_ca {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            installed.borrow_mut().push(pem.to_string());
+            Ok(())
+        });
+        drop(guest);
+
+        let mut replies = Vec::new();
+        while let Ok((msg_type, payload)) = read_frame(&mut host) {
+            assert_eq!(payload, b"{}");
+            replies.push(msg_type);
+        }
+        (result, installed.into_inner(), replies)
+    }
+
+    #[test]
+    fn command_arguments_are_not_logged() {
+        let cmd = serde_json::from_str(
+            r#"{"id":1,"cmd":"curl","args":["-H","token hunter2"],"env":{"KEY":"hunter2"},"cwd":"/"}"#,
+        )
+        .unwrap();
+        assert_eq!(describe_command(&cmd), r#"exec "curl" (2 args, tty=false)"#);
+    }
+
+    #[test]
+    fn reads_command_without_ca_certificate() {
+        let (cmd, installed, replies) = exchange(&[(MessageType::ExecuteCommand, EXECUTE)], true);
+        assert_eq!(cmd.unwrap().unwrap().id, 7);
+        assert!(installed.is_empty());
+        assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn installs_ca_certificate_before_command() {
+        let (cmd, installed, replies) = exchange(
+            &[
+                (MessageType::InstallCaCert, INSTALL),
+                (MessageType::ExecuteCommand, EXECUTE),
+            ],
+            true,
+        );
+        assert_eq!(cmd.unwrap().unwrap().id, 7);
+        assert_eq!(installed, ["line1\nline2"]);
+        assert_eq!(replies, [MessageType::Ready]);
+    }
+
+    #[test]
+    fn host_may_disconnect_after_installing_ca_certificate() {
+        let (cmd, installed, replies) = exchange(&[(MessageType::InstallCaCert, INSTALL)], true);
+        assert!(cmd.unwrap().is_none());
+        assert_eq!(installed.len(), 1);
+        assert_eq!(replies, [MessageType::Ready]);
+
+        assert!(exchange(&[], true).0.is_err());
+    }
+
+    #[test]
+    fn rejected_ca_certificate_is_not_acknowledged() {
+        for (payload, accept_ca) in [(INSTALL, false), (b"{}", true), (b"junk", true)] {
+            let (cmd, _, replies) = exchange(
+                &[
+                    (MessageType::InstallCaCert, payload),
+                    (MessageType::ExecuteCommand, EXECUTE),
+                ],
+                accept_ca,
+            );
+            assert!(cmd.is_err());
+            assert!(replies.is_empty());
+        }
+    }
+
+    #[test]
+    fn other_messages_are_rejected() {
+        let (cmd, _, replies) = exchange(&[(MessageType::InputData, b"{}")], true);
+        assert_eq!(cmd.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(replies.is_empty());
+    }
+
+    #[test]
+    fn unauthenticated_ca_certificate_is_rejected() {
+        let (mut host, mut guest) = VsockStream::pair();
+        write_frame(&mut host, MessageType::InstallCaCert, INSTALL).unwrap();
+        let error = handshake(&mut guest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

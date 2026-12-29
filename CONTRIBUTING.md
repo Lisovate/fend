@@ -10,8 +10,9 @@ so we can discuss the direction before you spend time building it.
 ## Prerequisites
 
 - macOS 14+ on Apple Silicon for the primary host path
-- Xcode 15+ for the Swift CLI and daemon
-- Rust stable
+- Xcode 15+ for `fend-vz-helper`, the small Swift program that runs VMs with
+  Virtualization.framework
+- Rust stable, for the CLI, the daemon and the guest agent
 - Rust target: `aarch64-unknown-linux-musl`
 - Docker — **contributors only**, for building the guest rootfs image
   locally via `fend setup --build-from-source`. End users never need
@@ -28,15 +29,14 @@ rustup target add aarch64-unknown-linux-musl
 The release pipeline publishes a `fend-runtime-darwin-arm64-v<VERSION>.tar.xz`
 asset to GitHub Releases for every tag, and the notarized `fend` binary
 auto-fetches + SHA-verifies that asset on first run. When you're working
-from a `swift run`/`swift build` source tree the binary is unsigned and
-its baked SHA is the empty-string `dev` placeholder, so the prebuilt
-path is intentionally disabled.
+from a source tree the baked SHA is the empty-string `dev` placeholder, so
+the prebuilt path is intentionally disabled.
 
 Two options for getting a runtime in your dev checkout:
 
 1. Build `fendd` (see [Building](#building)), then run
    `fend setup --build-from-source`. This invokes
-   `swift/scripts/prepare-runtime.sh`, which downloads the Ubuntu cloud
+   `scripts/prepare-macos-runtime.sh`, which downloads the Ubuntu cloud
    kernel, builds the initramfs, and produces `~/.fend/runtime/` from
    scratch via Docker. Slow (~5–10 min) and needs Docker, but is the
    only way to test boot/runtime changes without cutting a release.
@@ -51,18 +51,31 @@ built before that change will not boot.
 (FEND_DEV=1)" in the contributor-tools section when it detects either
 of these, and softens Docker/Rust warnings accordingly.
 
-`swift/Sources/FendCommon/RuntimeManifest.swift` must stay committed as the
+`crates/fend-core/src/runtime_manifest.rs` must stay committed as the
 `dev` placeholder. `release.yml` generates the real one with
 `scripts/write-runtime-manifest.sh`, and `scripts/check-versions.sh` fails if
-a generated copy is committed. If you change its members, update the
-generator too; CI builds the Swift package against both.
+a generated copy is committed. If you change its items, update the
+generator too; CI builds the workspace against both.
 
 ## Building
 
-Swift CLI + daemon:
+On macOS, build `fend`, `fend-daemon` and `fend-vz-helper`, and stage them
+ad-hoc signed in `packages/cli-darwin-arm64/bin/`:
 
 ```bash
-make -C swift sign
+FEND_AD_HOC=1 ./scripts/build-binary.sh
+node bin/fend.js --version
+```
+
+macOS only lets a program start VMs if it is signed with the virtualization
+entitlement. Only `fend-vz-helper` needs it. `fend` finds the helper next to
+itself, or wherever `FEND_VZ_HELPER` points, so you can also run a plain
+`cargo build` against the staged helper.
+
+On Linux:
+
+```bash
+cargo build -p fend-cli -p fend-daemon
 ```
 
 Rust guest agent:
@@ -73,10 +86,17 @@ cd fendd && cargo build --release --target aarch64-unknown-linux-musl
 
 ## Running tests
 
-Swift:
+Host workspace (`fend`, `fend-daemon`, `fend-core`, `fend-audit`):
 
 ```bash
-swift test --package-path swift
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+macOS VM helper:
+
+```bash
+swift test --package-path macos/fend-vz-helper
 ```
 
 Rust guest agent:

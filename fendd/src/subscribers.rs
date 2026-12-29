@@ -28,8 +28,7 @@ impl Subscribers {
 
     /// Drop disconnected subscribers so they stop occupying slots.
     pub fn prune_closed(&mut self) {
-        self.0
-            .retain(|subscriber| !subscriber.stream.is_closed());
+        self.0.retain(|subscriber| !subscriber.stream.is_closed());
     }
 
     /// Send events to everyone, dropping subscribers that can't be written to.

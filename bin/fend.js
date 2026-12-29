@@ -28,13 +28,10 @@ function findBinary() {
   );
   if (fs.existsSync(dev)) return dev;
 
-  if (target === "linux-x64") {
-    for (const candidate of [
-      path.resolve(__dirname, "..", "linux", "target", "release", "fend"),
-      path.resolve(__dirname, "..", "linux", "target", "debug", "fend"),
-    ]) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
+  // Local dev: a plain `cargo build` in the repo root.
+  for (const profile of ["release", "debug"]) {
+    const built = path.resolve(__dirname, "..", "target", profile, "fend");
+    if (fs.existsSync(built)) return built;
   }
 
   return null;
@@ -44,21 +41,18 @@ const binary = findBinary();
 if (!binary) {
   if (!PACKAGED.includes(target)) {
     console.error(`fend: ${target} is not packaged yet.`);
-    if (target === "linux-x64") {
-      console.error(`Local dev fallback: build the Rust Linux binary first:`);
-      console.error(`  cargo build --manifest-path linux/Cargo.toml --bin fend`);
-    } else {
-      console.error(`Roadmap: https://github.com/Lisovate/fend`);
-    }
+    console.error(`Roadmap: https://github.com/Lisovate/fend`);
     process.exit(1);
   }
 
   console.error(`fend: native binary for ${target} is missing.`);
   console.error(`If you installed via npm, optional deps may have been skipped:`);
   console.error(`  npm install ${pkg}`);
+  console.error(`In a source checkout, build and stage the binaries with:`);
   if (target === "linux-x64") {
-    console.error(`For local packaging tests, stage the Linux binaries with:`);
     console.error(`  ./scripts/build-linux-binary.sh`);
+  } else {
+    console.error(`  FEND_AD_HOC=1 ./scripts/build-binary.sh`);
   }
   process.exit(1);
 }
