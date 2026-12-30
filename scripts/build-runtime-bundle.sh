@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Build the macOS arm64 guest runtime as a single distributable bundle.
+# Build the guest runtime for one target as a single distributable bundle.
 #
-# Produces:
-#   <output-dir>/fend-runtime-darwin-arm64-v<VERSION>.tar.xz
-#   <output-dir>/fend-runtime-darwin-arm64-v<VERSION>.tar.xz.sha256
-#   <output-dir>/manifest.json   (per-file SHAs, fendd version, kernel source)
+# Produces, with NAME=fend-runtime-<target>-v<VERSION>:
+#   <output-dir>/NAME.tar.xz
+#   <output-dir>/NAME.tar.xz.sha256
+#   <output-dir>/NAME.manifest.json   (per-file SHAs, fendd version, kernel source)
+#
+# Targets are named after the host. The guest has the same architecture:
+#   darwin-arm64   aarch64 guest
+#   linux-x86_64   x86_64 guest
 #
 # Bundle contents (untarred):
 #   vmlinuz, initrd, rootfs.img, manifest.json
+#
+# fendd and the kernel modules are part of the initrd (build-initrd.sh), so
+# rootfs.img is a plain Ubuntu (rootfs.Dockerfile, oci-to-rootfs.sh).
 #
 # Every download is verified before use, and any mismatch aborts the build:
 #   kernel          SHA256SUMS, signed by the Ubuntu cloud image key
@@ -19,17 +26,19 @@
 # Claude Code is not part of the bundle. The guest reads it from the host's
 # tools directory, mounted at /opt/tools.
 #
-# Designed for CI on an Ubuntu arm64 runner (ubuntu-24.04-arm).
+# Designed for CI on an Ubuntu runner with the architecture of the guest:
+# ubuntu-24.04-arm for darwin-arm64, ubuntu-24.04 for linux-x86_64.
 #
 # Requirements on the runner:
 #   - curl, cpio, gzip, tar, zstd, xz, sha256sum, file, jq, strings, dpkg-deb
 #   - gpgv and the ubuntu-keyring package
-#   - docker (used for the Alpine packages and the rootfs.img mke2fs step)
-#   - an aarch64-unknown-linux-musl fendd built from this repo's fendd/
+#   - docker (used for the Alpine packages and rootfs.img)
+#   - a fendd built from this repo's fendd/ for <arch>-unknown-linux-musl
 #
 # Usage:
-#   (cd fendd && cargo build --release --locked --target aarch64-unknown-linux-musl --bin fendd)
+#   (cd fendd && cargo build --release --locked --target x86_64-unknown-linux-musl --bin fendd)
 #   ./scripts/build-runtime-bundle.sh \
+#       --target linux-x86_64 \
 #       --version 0.1.0-alpha.3 \
 #       --output-dir /tmp/fend-runtime-out
 
@@ -45,8 +54,9 @@ die() {
 
 # ─── arg parsing ─────────────────────────────────────────────────────
 
+TARGET=""
 VERSION=""
-FENDD_BIN="${FENDD_BIN:-${PROJECT_ROOT}/fendd/target/aarch64-unknown-linux-musl/release/fendd}"
+FENDD_BIN="${FENDD_BIN:-}"
 OUTPUT_DIR=""
 
 usage() {
@@ -54,8 +64,10 @@ usage() {
 usage: ./scripts/build-runtime-bundle.sh [options]
 
 options:
+  --target TARGET           darwin-arm64 or linux-x86_64. Default: the one whose
+                            guests have the architecture of this machine.
   --version VERSION         Fend version this bundle is for (no leading v).
-  --fendd-bin PATH          aarch64-musl fendd binary to embed in the rootfs.
+  --fendd-bin PATH          Static musl fendd binary to embed in the initrd.
                             Default: $FENDD_BIN, then the release build in
                             fendd/target/.
   --output-dir PATH         Where to write bundle + manifest + sha256 sidecar.
@@ -66,9 +78,10 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --version|--fendd-bin|--output-dir)
+        --target|--version|--fendd-bin|--output-dir)
             [ $# -ge 2 ] || die "$1 needs a value"
             case "$1" in
+                --target) TARGET="$2" ;;
                 --version) VERSION="$2" ;;
                 --fendd-bin) FENDD_BIN="$2" ;;
                 --output-dir) OUTPUT_DIR="$2" ;;
@@ -83,6 +96,40 @@ done
 VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 [[ "$VERSION" =~ $VERSION_RE ]] \
     || die "--version must be semver without a leading v, got: $(printf '%q' "$VERSION")"
+
+# ─── target ──────────────────────────────────────────────────────────
+
+if [ -z "$TARGET" ]; then
+    case "$(uname -s):$(uname -m)" in
+        Linux:x86_64) TARGET="linux-x86_64" ;;
+        Darwin:arm64|Linux:aarch64) TARGET="darwin-arm64" ;;
+        *) die "no default target for $(uname -s) $(uname -m), use --target" ;;
+    esac
+fi
+
+# KERNEL_FORMAT and FENDD_FORMAT are part of what `file` prints.
+case "$TARGET" in
+    darwin-arm64)
+        ARCH="aarch64"
+        DEB_ARCH="arm64"
+        KERNEL_FORMAT="ARM64"
+        FENDD_FORMAT="aarch64"
+        UBUNTU_ARCHIVE="https://ports.ubuntu.com/ubuntu-ports"
+        ;;
+    linux-x86_64)
+        ARCH="x86_64"
+        DEB_ARCH="amd64"
+        KERNEL_FORMAT="bzImage"
+        FENDD_FORMAT="x86-64"
+        # Plain HTTP, as in Ubuntu's own sources: everything from there is
+        # checked against the archive key.
+        UBUNTU_ARCHIVE="http://archive.ubuntu.com/ubuntu"
+        ;;
+    *) die "--target must be darwin-arm64 or linux-x86_64, got: $(printf '%q' "$TARGET")" ;;
+esac
+DOCKER_PLATFORM="linux/${DEB_ARCH}"
+FENDD_TARGET="${ARCH}-unknown-linux-musl"
+FENDD_BIN="${FENDD_BIN:-${PROJECT_ROOT}/fendd/target/${FENDD_TARGET}/release/fendd}"
 
 # ─── tool prereqs ────────────────────────────────────────────────────
 
@@ -100,13 +147,14 @@ docker info >/dev/null 2>&1 || die "docker daemon not running on the runner"
 
 if [ ! -x "$FENDD_BIN" ]; then
     echo "fend: fendd binary not found or not executable at $FENDD_BIN" >&2
-    echo "      build it first: cd fendd && cargo build --release --locked --target aarch64-unknown-linux-musl --bin fendd" >&2
+    echo "      build it first: cd fendd && cargo build --release --locked --target ${FENDD_TARGET} --bin fendd" >&2
     exit 1
 fi
 
-FENDD_TYPE="$(file -b "$FENDD_BIN")"
-[[ "$FENDD_TYPE" == *"ELF 64-bit"*aarch64* ]] \
-    || die "fendd is not an aarch64 ELF binary: $FENDD_TYPE"
+# Root filesystems don't have to contain the libraries of a dynamic one.
+FENDD_TYPE="$(file -bL "$FENDD_BIN")"
+[[ "$FENDD_TYPE" == *"ELF 64-bit"*"$FENDD_FORMAT"*static* ]] \
+    || die "fendd is not a static ${ARCH} ELF binary: $FENDD_TYPE"
 
 # ─── workspace ───────────────────────────────────────────────────────
 
@@ -127,12 +175,11 @@ INITRD_PATH="$STAGE_DIR/initrd"
 ROOTFS_PATH="$STAGE_DIR/rootfs.img"
 
 UBUNTU_BASE="https://cloud-images.ubuntu.com/releases/noble/release/unpacked"
-UBUNTU_PORTS="https://ports.ubuntu.com/ubuntu-ports"
-KERNEL_FILE="ubuntu-24.04-server-cloudimg-arm64-vmlinuz-generic"
+KERNEL_FILE="ubuntu-24.04-server-cloudimg-${DEB_ARCH}-vmlinuz-generic"
 ALPINE_VERSION="3.21"
 ALPINE_REPO="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/main"
 
-echo "fend: building runtime bundle for v${VERSION}"
+echo "fend: building ${TARGET} runtime bundle for v${VERSION}"
 echo "  fendd:  $FENDD_BIN"
 echo "  stage:  $STAGE_DIR"
 echo "  work:   $WORK_DIR"
@@ -141,8 +188,10 @@ echo "  output: $OUTPUT_DIR"
 # ─── download + verification helpers ─────────────────────────────────
 
 fetch() {
-    local url="$1" dest="$2"
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    local url="$1" dest="$2" protocol="=https"
+    # Everything else has to be HTTPS, see UBUNTU_ARCHIVE.
+    [[ "$url" != http://archive.ubuntu.com/* ]] || protocol="=http,https"
+    curl --proto "$protocol" --proto-redir "$protocol" --tlsv1.2 \
         --fail --silent --show-error --location \
         --retry 5 --retry-all-errors --retry-delay 2 \
         --output "$dest" "$url" \
@@ -187,41 +236,41 @@ packages_entry() {
     ' "$packages"
 }
 
-# Download a .deb from the Ubuntu ports archive, checked back to the archive key.
+# Download a .deb from the Ubuntu archive, checked back to the archive key.
 fetch_ubuntu_deb() {
     local package="$1" dest="$2"
-    local suite dir entry index="main/binary-arm64/Packages.gz"
+    local suite dir entry index="main/binary-${DEB_ARCH}/Packages.gz"
 
     for suite in noble-updates noble-security noble; do
         dir="${WORK_DIR}/apt/${suite}"
         mkdir -p "$dir"
 
-        fetch "${UBUNTU_PORTS}/dists/${suite}/InRelease" "${dir}/InRelease"
+        fetch "${UBUNTU_ARCHIVE}/dists/${suite}/InRelease" "${dir}/InRelease"
         # Read hashes only from gpgv's output, which is the signed text.
         gpgv --quiet --keyring "$ARCHIVE_KEYRING" \
             --output "${dir}/Release" "${dir}/InRelease" \
             || die "bad signature on the ${suite} InRelease file"
 
-        fetch "${UBUNTU_PORTS}/dists/${suite}/${index}" "${dir}/Packages.gz"
+        fetch "${UBUNTU_ARCHIVE}/dists/${suite}/${index}" "${dir}/Packages.gz"
         verify_sha256 "${dir}/Packages.gz" \
             "$(release_sha256 "${dir}/Release" "$index")" "${suite} ${index}"
         gunzip -f "${dir}/Packages.gz"
 
         entry="$(packages_entry "${dir}/Packages" "$package")"
         if [ -n "$entry" ]; then
-            fetch "${UBUNTU_PORTS}/${entry% *}" "$dest"
+            fetch "${UBUNTU_ARCHIVE}/${entry% *}" "$dest"
             verify_sha256 "$dest" "${entry#* }" "$package"
             echo "  verified: $package (${suite})"
             return
         fi
     done
 
-    die "$package is not in the Ubuntu noble arm64 package indexes"
+    die "$package is not in the Ubuntu noble ${DEB_ARCH} package indexes"
 }
 
 # ─── step 1: kernel ──────────────────────────────────────────────────
 
-echo "fend: downloading Ubuntu 24.04 arm64 cloud kernel..."
+echo "fend: downloading Ubuntu 24.04 ${DEB_ARCH} cloud kernel..."
 fetch "${UBUNTU_BASE}/SHA256SUMS" "${WORK_DIR}/SHA256SUMS"
 fetch "${UBUNTU_BASE}/SHA256SUMS.gpg" "${WORK_DIR}/SHA256SUMS.gpg"
 gpgv --quiet --keyring "$CLOUDIMAGE_KEYRING" \
@@ -239,8 +288,8 @@ else
 fi
 
 KERNEL_TYPE="$(file -b "$KERNEL_PATH")"
-[[ "$KERNEL_TYPE" == *ARM64* ]] \
-    || die "kernel is not ARM64 boot Image format: $KERNEL_TYPE"
+[[ "$KERNEL_TYPE" == *"$KERNEL_FORMAT"* ]] \
+    || die "kernel is not in ${KERNEL_FORMAT} format: $KERNEL_TYPE"
 echo "  kernel: $(du -h "$KERNEL_PATH" | cut -f1) (${KERNEL_TYPE})"
 
 # ─── step 2: busybox + musl from Alpine ──────────────────────────────
@@ -252,7 +301,7 @@ mkdir -p "$APK_DIR"
 # each package's checksums and signature, and fails on any untrusted package.
 # $1 is expanded by the shell in the container.
 # shellcheck disable=SC2016
-docker run --rm --platform linux/arm64 \
+docker run --rm --platform "$DOCKER_PLATFORM" \
     -v "${APK_DIR}:/out" \
     "alpine:${ALPINE_VERSION}" /bin/sh -euc '
         echo "$1" > /etc/apk/repositories
@@ -273,15 +322,15 @@ extract_apk_file() {
     echo "  ${apks[0]##*/}: $member"
 }
 extract_apk_file busybox bin/busybox
-extract_apk_file musl lib/ld-musl-aarch64.so.1
+extract_apk_file musl "lib/ld-musl-${ARCH}.so.1"
 BUSYBOX_PATH="$APK_DIR/bin/busybox"
-MUSL_PATH="$APK_DIR/lib/ld-musl-aarch64.so.1"
+MUSL_PATH="$APK_DIR/lib/ld-musl-${ARCH}.so.1"
 
 # ─── step 3: Ubuntu kernel modules deb ───────────────────────────────
 
 echo "fend: downloading kernel modules..."
 KVER="$(strings "$KERNEL_PATH" \
-    | awk '!seen && match($0, /^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic/) {
+    | awk '!seen && match($0, /[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic/) {
                print substr($0, RSTART, RLENGTH); seen = 1 }')"
 # Modules only load into the exact kernel they were built for, so don't guess.
 [ -n "$KVER" ] || die "could not detect the kernel version"
@@ -289,137 +338,22 @@ KVER="$(strings "$KERNEL_PATH" \
 fetch_ubuntu_deb "linux-modules-${KVER}" "${WORK_DIR}/modules.deb"
 dpkg-deb -x "${WORK_DIR}/modules.deb" "${WORK_DIR}/modules_extract"
 
-BUILTIN_LIST="$(find "${WORK_DIR}/modules_extract" -name modules.builtin -type f -print -quit)"
-[ -n "$BUILTIN_LIST" ] || die "modules.builtin missing from linux-modules-${KVER}"
-
-# In load order: insmod does not resolve dependencies.
-MODULES=(virtio virtio_ring virtio_pci failover net_failover virtio_net
-         fuse virtiofs
-         vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport)
-
-MODULES_DIR="${WORK_DIR}/modules"
-mkdir -p "$MODULES_DIR"
-for mod in "${MODULES[@]}"; do
-    mod_file="$(find "${WORK_DIR}/modules_extract" -name "${mod}.ko*" -type f -print -quit)"
-    case "$mod_file" in
-        *.ko)     cp "$mod_file" "$MODULES_DIR/${mod}.ko" ;;
-        *.ko.zst) zstd -d -q "$mod_file" -o "$MODULES_DIR/${mod}.ko" ;;
-        *.ko.xz)  xz -dc "$mod_file" > "$MODULES_DIR/${mod}.ko" ;;
-        *.ko.gz)  gunzip -c "$mod_file" > "$MODULES_DIR/${mod}.ko" ;;
-        *)
-            grep -q "/${mod}\.ko\$" "$BUILTIN_LIST" \
-                || die "kernel $KVER has no ${mod} module, loadable or built in"
-            ;;
-    esac
-done
-MOD_COUNT="$(find "$MODULES_DIR" -name '*.ko' | wc -l | tr -d ' ')"
-echo "  modules:  $MOD_COUNT loadable, $(( ${#MODULES[@]} - MOD_COUNT )) built in (kver $KVER)"
-
 # ─── step 4: initramfs ───────────────────────────────────────────────
 
 echo "fend: building initramfs..."
-INITRD_ROOT="${WORK_DIR}/initrd_root"
-mkdir -p "$INITRD_ROOT"/{bin,dev,proc,lib/modules,mnt/root}
-
-install -m 0755 "$MUSL_PATH" "$INITRD_ROOT/lib/ld-musl-aarch64.so.1"
-install -m 0755 "$BUSYBOX_PATH" "$INITRD_ROOT/bin/busybox"
-for cmd in sh mount insmod switch_root; do
-    ln -sf busybox "$INITRD_ROOT/bin/$cmd"
-done
-
-find "$MODULES_DIR" -name '*.ko' -exec cp -t "$INITRD_ROOT/lib/modules/" {} +
-
-cat > "$INITRD_ROOT/init" <<INIT_EOF
-#!/bin/sh
-/bin/mount -t devtmpfs devtmpfs /dev
-/bin/mount -t proc proc /proc
-for m in ${MODULES[*]}; do
-    [ -f "/lib/modules/\$m.ko" ] && /bin/insmod "/lib/modules/\$m.ko"
-done
-/bin/mount -t ext4 /dev/vda /mnt/root
-exec /bin/switch_root /mnt/root /usr/local/bin/fendd
-INIT_EOF
-chmod +x "$INITRD_ROOT/init"
-
-( cd "$INITRD_ROOT" && find . | cpio -o -H newc --quiet | gzip > "$INITRD_PATH" )
-echo "  initrd:   $(du -h "$INITRD_PATH" | cut -f1)"
+bash "${SCRIPT_DIR}/build-initrd.sh" --fendd "$FENDD_BIN" \
+    --busybox "$BUSYBOX_PATH" --musl "$MUSL_PATH" \
+    --modules "${WORK_DIR}/modules_extract" --output "$INITRD_PATH"
 
 # ─── step 5: rootfs.img via Docker ───────────────────────────────────
 
 echo "fend: building rootfs.img via docker..."
-ROOTFS_BUILD="${WORK_DIR}/rootfs_build"
-mkdir -p "$ROOTFS_BUILD"
-cp "$FENDD_BIN" "$ROOTFS_BUILD/fendd"
-cp -r "$MODULES_DIR" "$ROOTFS_BUILD/modules"
-
-cat > "$ROOTFS_BUILD/Dockerfile" <<'DOCKER_EOF'
-FROM ubuntu:24.04 AS rootfs
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git curl ca-certificates openssh-client kmod \
-    isc-dhcp-client iproute2 iputils-ping e2fsprogs \
-    && rm -rf /var/lib/apt/lists/*
-RUN if id -u 1000 >/dev/null 2>&1; then \
-      existing=$(getent passwd 1000 | cut -d: -f1); \
-      usermod -l user -d /home/user -m -s /bin/bash "$existing"; \
-      groupmod -n user "$existing" 2>/dev/null || true; \
-    else \
-      useradd -m -u 1000 -s /bin/bash user; \
-    fi
-COPY fendd /usr/local/bin/fendd
-RUN chmod +x /usr/local/bin/fendd
-COPY modules/ /lib/modules/
-RUN mkdir -p /workspace /opt/tools /home/user/.npm /home/user/.local/bin \
-    && chown -R 1000:1000 /home/user
-RUN echo "nameserver 192.168.64.1" > /etc/resolv.conf.fend
-RUN printf '127.0.0.1 localhost fend\n::1 localhost ip6-localhost ip6-loopback\n' > /etc/hosts.fend
-RUN printf '#!/bin/sh\ncase "$1" in\n  bound|renew)\n    ip addr add "$ip/$mask" dev "$interface" 2>/dev/null\n    [ -n "$router" ] && ip route add default via "$router" dev "$interface" 2>/dev/null\n    [ -n "$dns" ] && echo "nameserver $dns" > /etc/resolv.conf\n    ;;\nesac\n' > /bin/simple_dhcp.sh \
-    && chmod +x /bin/simple_dhcp.sh
-RUN [ -f /usr/bin/env ] || ln -sf /bin/env /usr/bin/env
-DOCKER_EOF
-
-docker build --platform linux/arm64 -t fend-rootfs-builder "$ROOTFS_BUILD" >/dev/null
-
-CONTAINER_ID="$(docker create --platform linux/arm64 fend-rootfs-builder /bin/true)"
-ROOTFS_TAR="${WORK_DIR}/rootfs.tar"
-docker export "$CONTAINER_ID" -o "$ROOTFS_TAR"
-docker rm "$CONTAINER_ID" >/dev/null
-
-TAR_SIZE_MB="$(du -m "$ROOTFS_TAR" | cut -f1)"
-IMG_SIZE_MB=$(( TAR_SIZE_MB + TAR_SIZE_MB / 5 ))
-if [ "$IMG_SIZE_MB" -lt 512 ]; then
-    IMG_SIZE_MB=512
-fi
-
-cat > "$ROOTFS_BUILD/Dockerfile.mkfs" <<'MKFS_EOF'
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs \
-    && rm -rf /var/lib/apt/lists/*
-MKFS_EOF
-docker build --platform linux/arm64 -t fend-mkfs -f "$ROOTFS_BUILD/Dockerfile.mkfs" "$ROOTFS_BUILD" >/dev/null
-
-# $1 is expanded by the shell in the container.
-# shellcheck disable=SC2016
-docker run --rm --platform linux/arm64 \
-    -v "${ROOTFS_TAR}:/rootfs.tar:ro" \
-    -v "${STAGE_DIR}:/output" \
-    fend-mkfs /bin/bash -euc '
-        mkdir -p /rootfs_dir
-        tar -xf /rootfs.tar -C /rootfs_dir
-        rm -rf /rootfs_dir/.dockerenv /rootfs_dir/proc/* /rootfs_dir/sys/* /rootfs_dir/dev/*
-        mkdir -p /rootfs_dir/proc /rootfs_dir/sys /rootfs_dir/dev /rootfs_dir/dev/pts /rootfs_dir/tmp
-        chmod 1777 /rootfs_dir/tmp
-        # /etc/hosts is read-only during docker build, so it is staged there.
-        mv /rootfs_dir/etc/hosts.fend /rootfs_dir/etc/hosts
-        mke2fs -t ext4 -d /rootfs_dir -L fend-rootfs -m 1 -N 100000 \
-            /output/rootfs.img "${1}M"
-        chmod 0644 /output/rootfs.img
-    ' bash "$IMG_SIZE_MB" >/dev/null
-
-docker rmi fend-rootfs-builder fend-mkfs >/dev/null 2>&1 || true
-
-[ -f "$ROOTFS_PATH" ] || die "rootfs.img was not created"
-echo "  rootfs:   $(du -h "$ROOTFS_PATH" | cut -f1) (mke2fs ${IMG_SIZE_MB}MB)"
+ROOTFS_IMAGE="fend-rootfs-builder"
+docker build --platform "$DOCKER_PLATFORM" -t "$ROOTFS_IMAGE" - \
+    < "${SCRIPT_DIR}/rootfs.Dockerfile" >/dev/null
+bash "${SCRIPT_DIR}/oci-to-rootfs.sh" --engine docker --platform "$DOCKER_PLATFORM" \
+    "$ROOTFS_IMAGE" "$ROOTFS_PATH"
+docker rmi "$ROOTFS_IMAGE" >/dev/null 2>&1 || true
 
 # ─── step 6: manifest ────────────────────────────────────────────────
 
@@ -429,12 +363,12 @@ INITRD_SHA="$(sha256sum "$INITRD_PATH" | cut -d' ' -f1)"
 ROOTFS_SHA="$(sha256sum "$ROOTFS_PATH" | cut -d' ' -f1)"
 FENDD_SHA="$(sha256sum "$FENDD_BIN" | cut -d' ' -f1)"
 
-# Keep schema_version in step with SCHEMA_VERSION in write-runtime-manifest.sh:
-# fend rejects bundles with a newer schema than its own.
+# Keep schema_version in step with SCHEMA_VERSION in
+# crates/fend-core/src/runtime_bundle.rs: fend rejects bundles with another one.
 MANIFEST_PATH="$STAGE_DIR/manifest.json"
 jq -n \
     --arg version "$VERSION" \
-    --arg target "darwin-arm64" \
+    --arg target "$TARGET" \
     --arg kver "$KVER" \
     --arg kernel_source "${UBUNTU_BASE}/${KERNEL_FILE}" \
     --arg fendd_sha "$FENDD_SHA" \
@@ -442,7 +376,7 @@ jq -n \
     --arg initrd_sha "$INITRD_SHA" \
     --arg rootfs_sha "$ROOTFS_SHA" \
     '{
-        schema_version: 2,
+        schema_version: 3,
         runtime_version: $version,
         target: $target,
         kernel_version: $kver,
@@ -457,7 +391,8 @@ jq -n \
 
 # ─── step 7: tar + xz bundle (native liblzma in macOS /usr/bin/tar) ──
 
-BUNDLE_NAME="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
+BASE_NAME="fend-runtime-${TARGET}-v${VERSION}"
+BUNDLE_NAME="${BASE_NAME}.tar.xz"
 BUNDLE_PATH="$OUTPUT_DIR/$BUNDLE_NAME"
 
 echo "fend: compressing bundle..."
@@ -469,8 +404,8 @@ BUNDLE_SHA="$(sha256sum "$BUNDLE_PATH" | cut -d' ' -f1)"
 echo "$BUNDLE_SHA  $BUNDLE_NAME" > "${BUNDLE_PATH}.sha256"
 
 # Also copy the manifest to the output dir as a sidecar so consumers
-# can read versions without untarring.
-cp "$MANIFEST_PATH" "$OUTPUT_DIR/manifest.json"
+# can read versions without untarring. write-runtime-manifest.sh needs its SHA.
+cp "$MANIFEST_PATH" "$OUTPUT_DIR/${BASE_NAME}.manifest.json"
 
 echo ""
 echo "fend: runtime bundle ready"

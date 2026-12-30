@@ -7,6 +7,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const KNOWN_VIRTIOFSD_PATHS: &[&str] = &[
     "/usr/lib/virtiofsd",
@@ -231,6 +233,45 @@ pub fn resolve_passt() -> Option<PathBuf> {
     find_in_path("passt")
 }
 
+/// Options that make `systemd-run` become the program that follows them, in a
+/// new scope of the user's systemd.
+pub const SYSTEMD_SCOPE_ARGS: [&str; 4] = ["--user", "--scope", "--quiet", "--collect"];
+
+/// How long creating a scope may take before it counts as unavailable.
+const SYSTEMD_SCOPE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `systemd-run`, if it can create scopes for this user right now. That takes a
+/// running systemd user instance, which containers and `su` sessions lack.
+pub fn resolve_systemd_scope() -> Option<PathBuf> {
+    find_in_path("systemd-run").filter(|program| can_create_scope(program, SYSTEMD_SCOPE_TIMEOUT))
+}
+
+/// Try it: whether a bus socket exists does not tell whether it works.
+fn can_create_scope(systemd_run: &Path, timeout: Duration) -> bool {
+    let mut command = Command::new(systemd_run);
+    command
+        .args(SYSTEMD_SCOPE_ARGS)
+        .args(["--", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 pub fn find_in_path(program: &str) -> Option<PathBuf> {
     locate_in_path(program, env::var_os("PATH").as_deref())
 }
@@ -305,6 +346,29 @@ mod tests {
         );
 
         assert_eq!(located, Some(override_dir.join("virtiofsd")));
+    }
+
+    #[test]
+    fn scopes_are_only_used_if_creating_one_works() {
+        let temp = TestDir::new("scope");
+        // Like `systemd-run`, this runs what follows "--".
+        let script = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = temp.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let long = Duration::from_secs(20);
+        let works = script(
+            "works",
+            r#"[ "$*" = "--user --scope --quiet --collect -- true" ]"#,
+        );
+        assert!(can_create_scope(&works, long));
+        assert!(!can_create_scope(&script("no-bus", "exit 1"), long));
+        assert!(!can_create_scope(&temp.path().join("missing"), long));
+        let hangs = script("hangs", "exec sleep 60");
+        assert!(!can_create_scope(&hangs, Duration::from_millis(50)));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::ca_cert::{self, CaFiles};
+use crate::cgroup;
 use crate::egress_proxy;
 use crate::protocol::*;
 use crate::reaper::{self, TrackedChild};
@@ -166,7 +167,8 @@ fn open_pty() -> io::Result<(File, OwnedFd)> {
     })
 }
 
-/// Command with environment, working directory and privilege drop applied.
+/// Command with environment, working directory, resource limits and privilege
+/// drop applied.
 ///
 /// Network access is decided by the host, which gives the VM no network card
 /// and no egress proxy in mode "off". Commands always share the VM's network
@@ -179,7 +181,17 @@ fn sandboxed_command(cmd: &ExecuteCommand) -> Command {
         .args(&cmd.args)
         .envs(build_env(cmd))
         .current_dir(&cmd.cwd);
-    unsafe { command.pre_exec(move || drop_root(uid, gid)) };
+    // Joining from the child itself, and before exec, leaves no moment in which
+    // the command could fork outside of the cgroup.
+    let workload = cgroup::workload_procs();
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(procs) = workload {
+                cgroup::join(procs)?;
+            }
+            drop_root(uid, gid)
+        })
+    };
     command
 }
 
@@ -307,7 +319,7 @@ fn resolve_command_identity(cwd: &str) -> (u32, u32) {
         .unwrap_or((DEFAULT_UID, DEFAULT_GID))
 }
 
-fn unprivileged_identity(uid: u32, gid: u32) -> (u32, u32) {
+pub fn unprivileged_identity(uid: u32, gid: u32) -> (u32, u32) {
     (
         if uid == 0 { DEFAULT_UID } else { uid },
         if gid == 0 { DEFAULT_GID } else { gid },

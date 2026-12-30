@@ -20,10 +20,11 @@ use crate::policy::CeilingSource;
 use crate::pool::{
     NativeLauncher, VmLauncher, VmPool, DEFAULT_GUEST_TIMEOUT, DEFAULT_IDLE_TTL, VMS_DIR,
 };
-use crate::port_forward::{wait_readable, PortListener};
+use crate::port_forward::{wait_for, wait_readable, PortListener};
 use crate::private_dir::{ensure_private_dir, remove_guest_dir};
 use crate::session::GuestCommand;
 use crate::signals::{self, SignalCapture};
+use crate::storage::staged::{StagedChange, StagedExport};
 use crate::transport::GuestStream;
 use crate::wire::{self, CommandEvent, OutputStream, COMMAND_ID};
 
@@ -48,12 +49,18 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// [`ipc::MAX_MESSAGE_SIZE`], whatever the guest sends.
 const MAX_OUTPUT_CHUNK: usize = 256 * 1024;
 
+/// Size of the staged changes sent in one message, unless a single one is larger.
+const MAX_CHANGES_LEN: usize = 512 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     /// Must be absolute. Its directory is made private to the user.
     pub socket_path: PathBuf,
     /// Must be absolute. Holds the pidfile and the VMs' run directories.
     pub state_dir: PathBuf,
+    /// Must be absolute. Holds what outlives the daemon: the disks of projects, and
+    /// files in quarantine.
+    pub home_dir: PathBuf,
     pub reap_interval: Duration,
     /// How long a VM may be without a session before it is stopped.
     pub idle_ttl: Duration,
@@ -66,9 +73,11 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// `home_dir` is the same as `state_dir` unless it is changed.
     pub fn new(socket_path: PathBuf, state_dir: PathBuf) -> Self {
         Self {
             socket_path,
+            home_dir: state_dir.clone(),
             state_dir,
             reap_interval: DEFAULT_REAP_INTERVAL,
             idle_ttl: DEFAULT_IDLE_TTL,
@@ -78,9 +87,13 @@ impl DaemonConfig {
         }
     }
 
-    /// The default locations, see [`ipc::default_socket_path`].
+    /// The default locations, see [`ipc::default_socket_path`] and
+    /// [`ipc::default_home_dir`].
     pub fn from_env() -> Self {
-        Self::new(ipc::default_socket_path(), ipc::default_state_dir())
+        Self {
+            home_dir: ipc::default_home_dir(),
+            ..Self::new(ipc::default_socket_path(), ipc::default_state_dir())
+        }
     }
 }
 
@@ -97,6 +110,8 @@ pub fn run_with_launcher(config: DaemonConfig, launcher: Box<dyn VmLauncher>) ->
     for dir in [&config.state_dir, socket_dir] {
         prepare_dir(dir)?;
     }
+    // Only what fend creates in there is made private.
+    check_absolute(&config.home_dir)?;
     // Held until this function returns, after the socket has been removed.
     let _pid_lock = PidLock::acquire(&config.state_dir.join(PIDFILE_NAME))?;
     let _signals = SignalCapture::start(&STOP_SIGNALS)?;
@@ -104,9 +119,12 @@ pub fn run_with_launcher(config: DaemonConfig, launcher: Box<dyn VmLauncher>) ->
     sweep_orphans(&config.state_dir.join(VMS_DIR));
 
     let mut pool = VmPool::with_launcher(config.state_dir.clone(), launcher);
+    pool.set_home(config.home_dir);
     pool.set_idle_ttl(config.idle_ttl);
     pool.set_guest_timeout(config.guest_timeout);
     pool.set_ceilings(config.ceilings);
+    // Orphan VMs are now down; quarantine anything they planted before a crash.
+    pool.sweep_saved_guards();
     let daemon = Arc::new(Daemon {
         pool,
         stop: Event::new()?,
@@ -171,15 +189,19 @@ fn log(message: fmt::Arguments<'_>) {
 }
 
 fn prepare_dir(path: &Path) -> io::Result<()> {
-    let result = if path.is_absolute() {
-        ensure_private_dir(path)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "must be an absolute path",
-        ))
-    };
-    result.map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+    check_absolute(path)?;
+    ensure_private_dir(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+fn check_absolute(path: &Path) -> io::Result<()> {
+    if path.is_absolute() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{}: must be an absolute path", path.display()),
+    ))
 }
 
 /// Listen on `path`, replacing the socket that a killed daemon left behind but
@@ -431,6 +453,7 @@ impl Daemon {
                 env,
                 cwd,
                 timeout_secs,
+                stdin,
                 ..
             } => {
                 let command = GuestCommand {
@@ -441,8 +464,13 @@ impl Daemon {
                     tty: false,
                     window_size: None,
                 };
+                let input = if stdin {
+                    CommandInput::Stream
+                } else {
+                    CommandInput::Empty
+                };
                 let timeout = timeout_secs.map(Duration::from_secs);
-                return self.run_command(client, vm_id, &command, timeout);
+                return self.run_command(client, vm_id, &command, input, timeout);
             }
             Request::Pty {
                 vm_id,
@@ -462,7 +490,7 @@ impl Daemon {
                     tty: true,
                     window_size: Some((rows, cols)),
                 };
-                return self.run_command(client, vm_id, &command, None);
+                return self.run_command(client, vm_id, &command, CommandInput::Terminal, None);
             }
             Request::ForwardPort {
                 vm_id,
@@ -491,6 +519,15 @@ impl Daemon {
                 .pool
                 .destroy(vm_id.as_deref(), project.as_deref(), wipe_cache)
                 .map(|count| Response::Destroyed { count }),
+            Request::StagedDiff { vm_id, project, .. } => {
+                return self.staged_changes(client, vm_id, project, StagedExport::diff);
+            }
+            Request::StagedApply { vm_id, project, .. } => {
+                return self.staged_changes(client, vm_id, project, StagedExport::apply);
+            }
+            Request::CheckWorkspace { project, .. } => Ok(Response::WorkspaceChecked {
+                warnings: self.pool.check_workspace(project.as_deref()),
+            }),
             Request::Status { .. } => Ok(Response::Status {
                 vms: self.pool.status(),
             }),
@@ -504,6 +541,43 @@ impl Daemon {
             Ok(response) => ipc::write_message(&mut client, &response),
             Err(error) => refuse(&mut client, error),
         }
+    }
+
+    /// Get the staged changes of a VM, and tell the client what `use_export` made of
+    /// them and the project.
+    fn staged_changes(
+        &self,
+        mut client: UnixStream,
+        vm_id: Option<String>,
+        project: Option<PathBuf>,
+        use_export: fn(&StagedExport, &Path) -> io::Result<Vec<StagedChange>>,
+    ) -> io::Result<()> {
+        let export = self
+            .pool
+            .export_staged(vm_id.as_deref(), project.as_deref());
+        let (vm_id, project, export) = match export {
+            Ok(export) => export,
+            Err(error) => return refuse(&mut client, error),
+        };
+        let changes = match use_export(&export, &project) {
+            Ok(changes) => changes,
+            Err(error) => {
+                return refuse(&mut client, format!("{}: {error}", project.display()));
+            }
+        };
+        let mut parts = split_changes(changes, MAX_CHANGES_LEN)
+            .into_iter()
+            .peekable();
+        while let Some(changes) = parts.next() {
+            let response = Response::StagedChanges {
+                vm_id: vm_id.clone(),
+                project: project.clone(),
+                changes,
+                more: parts.peek().is_some(),
+            };
+            ipc::write_message(&mut client, &response)?;
+        }
+        Ok(())
     }
 
     /// Hand out a VM, which is in use until the client disconnects.
@@ -524,6 +598,10 @@ impl Daemon {
             auth_token: outcome.guest.auth_token,
             egress_active: outcome.egress_port.is_some(),
             egress_port: outcome.egress_port,
+            cpus: outcome.cpus,
+            memory_mib: outcome.memory_mib,
+            disk_mib: outcome.disk_mib,
+            storage_mode: outcome.storage_mode,
         };
         ipc::write_message(&mut client, &response)?;
         self.wait_for_disconnect(&client);
@@ -582,6 +660,7 @@ impl Daemon {
         mut client: UnixStream,
         vm_id: String,
         command: &GuestCommand<'_>,
+        input: CommandInput,
         timeout: Option<Duration>,
     ) -> io::Result<()> {
         let guest = match self.pool.attach(&vm_id) {
@@ -589,12 +668,18 @@ impl Daemon {
             Err(error) => return refuse(&mut client, error),
         };
         let pool = &self.pool;
-        let _session = PoolSession { pool, vm_id };
+        let session = PoolSession { pool, vm_id };
         let guest = match command.start(&guest, self.guest_timeout) {
             Ok(guest) => guest,
             Err(error) => return refuse(&mut client, error),
         };
-        let last_event = self.relay_command(&client, guest, command.tty, timeout)?;
+        let last_event = self.relay_command(&client, guest, input, timeout)?;
+        // What the command planted in the project must not go unnoticed. If the
+        // client is already gone, the warnings stay for the next one.
+        for warning in pool.check_workspace_of(&session.vm_id) {
+            let event = warning_event(&warning, command.tty);
+            ipc::write_message(&mut client, &event)?;
+        }
         ipc::write_message(&mut client, &last_event)
     }
 
@@ -604,41 +689,52 @@ impl Daemon {
         &self,
         client: &UnixStream,
         mut guest: GuestStream,
-        tty: bool,
+        input: CommandInput,
         timeout: Option<Duration>,
     ) -> io::Result<StreamEvent> {
         // A timeout too long to represent is none.
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut guest_writer = guest.try_clone()?;
-        if !tty {
+        let guest_control = guest.try_clone()?;
+        if input == CommandInput::Empty {
             // If this fails, so does reading from the guest.
-            let end_of_input = wire::input_payload(COMMAND_ID, b"");
-            let _ = wire::write_frame(&mut guest_writer, wire::MESSAGE_INPUT_DATA, &end_of_input);
+            let _ = write_input(&mut guest_writer, b"");
         }
         let finished = Event::new()?;
 
+        // The guest then ends the command, and reading from it fails.
+        let interrupt = |reason: Option<String>| {
+            if reason.is_some() {
+                let _ = guest_control.shutdown(Shutdown::Both);
+            }
+            reason
+        };
         let (end, interruption) = thread::scope(|scope| {
+            // Apart from the frames, as passing on input blocks for as long as the
+            // command does not read it.
+            let watcher = thread::Builder::new()
+                .name("command-watcher".to_string())
+                .spawn_scoped(scope, || {
+                    interrupt(self.wait_for_interruption(client, &finished, deadline))
+                })?;
             let client_reader = thread::Builder::new()
                 .name("command-input".to_string())
                 .spawn_scoped(scope, || {
-                    let interruption = self.relay_client_frames(
+                    interrupt(relay_client_frames(
                         client,
                         &mut guest_writer,
                         &finished,
-                        tty,
-                        deadline,
-                    );
-                    if interruption.is_some() {
-                        // The guest ends the command, and reading from it fails.
-                        let _ = guest_writer.shutdown(Shutdown::Both);
-                    }
-                    interruption
-                })?;
-            let end = relay_output(&mut guest, client, tty);
+                        input,
+                    ))
+                })
+                // The scope waits for the watcher.
+                .inspect_err(|_| finished.trigger())?;
+            let end = relay_output(&mut guest, client, input == CommandInput::Terminal);
             finished.trigger();
             // Ends a write that the guest does not take.
             let _ = guest.shutdown(Shutdown::Both);
-            Ok::<_, io::Error>((end, client_reader.join().unwrap_or(None)))
+            let interruption = watcher.join().unwrap_or(None);
+            Ok::<_, io::Error>((end, interruption.or(client_reader.join().unwrap_or(None))))
         })?;
 
         match (end, interruption) {
@@ -649,14 +745,12 @@ impl Daemon {
         }
     }
 
-    /// Act on the client's frames until the command has `finished`. Anything
-    /// else that ends this is a reason to end the command, and is returned.
-    fn relay_client_frames(
+    /// Wait until the command has `finished`, or for a reason to end it, which is
+    /// returned.
+    fn wait_for_interruption(
         &self,
-        mut client: &UnixStream,
-        guest: &mut GuestStream,
+        client: &UnixStream,
         finished: &Event,
-        tty: bool,
         deadline: Option<Instant>,
     ) -> Option<String> {
         loop {
@@ -664,45 +758,92 @@ impl Daemon {
             if remaining == Some(Duration::ZERO) {
                 return Some("the command timed out".to_string());
             }
-            let fds = [client.as_raw_fd(), finished.fd(), self.closing.fd()];
-            match wait_readable(fds, remaining) {
-                Ok([_, true, _]) => return None,
-                Ok([_, _, true]) => return Some("fend-daemon is shutting down".to_string()),
-                Ok([true, ..]) => {}
-                Ok(_) => continue,
+            let fds = [
+                (finished.fd(), libc::POLLIN),
+                (self.closing.fd(), libc::POLLIN),
+                // Only a hangup: there may be frames that nobody reads yet.
+                (client.as_raw_fd(), 0),
+            ];
+            match wait_for(fds, remaining) {
+                Ok([true, ..]) => return None,
+                Ok([_, true, _]) => return Some("fend-daemon is shutting down".to_string()),
+                Ok([_, _, true]) => return Some("the client disconnected".to_string()),
+                Ok(_) => {}
                 Err(error) => return Some(error.to_string()),
             }
-            let frame = match ipc::read_message(&mut client) {
-                Ok(frame) => frame,
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    return Some(format!("invalid frame: {error}"));
-                }
-                Err(_) => return Some("the client disconnected".to_string()),
-            };
-            let (kind, payload) = match frame {
-                PtyClientFrame::Signal { signal } => (
-                    wire::MESSAGE_FORWARD_SIGNAL,
-                    wire::signal_payload(COMMAND_ID, signal),
-                ),
-                PtyClientFrame::Input { data_b64 } if tty => {
-                    let Some(data) = wire::base64_decode(&data_b64) else {
-                        return Some("invalid frame: input is not base64".to_string());
-                    };
-                    (
-                        wire::MESSAGE_INPUT_DATA,
-                        wire::input_payload(COMMAND_ID, &data),
-                    )
-                }
-                PtyClientFrame::Resize { rows, cols } if tty => (
-                    wire::MESSAGE_WINDOW_SIZE,
-                    wire::window_size_payload(COMMAND_ID, rows, cols),
-                ),
-                PtyClientFrame::Input { .. } | PtyClientFrame::Resize { .. } => continue,
-            };
-            // If this fails, so does reading from the guest.
-            let _ = wire::write_frame(guest, kind, &payload);
         }
     }
+}
+
+/// Where the input of a command comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandInput {
+    /// Typed by the client. The command runs on a terminal.
+    Terminal,
+    /// Sent by the client until it ends it.
+    Stream,
+    /// There is none.
+    Empty,
+}
+
+/// Act on the client's frames until the command has `finished`. Anything else
+/// that ends this is a reason to end the command, and is returned.
+fn relay_client_frames(
+    mut client: &UnixStream,
+    guest: &mut GuestStream,
+    finished: &Event,
+    mut input: CommandInput,
+) -> Option<String> {
+    loop {
+        match wait_readable([client.as_raw_fd(), finished.fd()], None) {
+            Ok([_, true]) => return None,
+            Ok([true, _]) => {}
+            Ok(_) => continue,
+            Err(error) => return Some(error.to_string()),
+        }
+        let frame = match ipc::read_message(&mut client) {
+            Ok(frame) => frame,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Some(format!("invalid frame: {error}"));
+            }
+            Err(_) => return Some("the client disconnected".to_string()),
+        };
+        // If writing fails, so does reading from the guest.
+        let _ = match (frame, input) {
+            (PtyClientFrame::Signal { signal }, _) => wire::write_frame(
+                guest,
+                wire::MESSAGE_FORWARD_SIGNAL,
+                &wire::signal_payload(COMMAND_ID, signal),
+            ),
+            (PtyClientFrame::Resize { rows, cols }, CommandInput::Terminal) => wire::write_frame(
+                guest,
+                wire::MESSAGE_WINDOW_SIZE,
+                &wire::window_size_payload(COMMAND_ID, rows, cols),
+            ),
+            (PtyClientFrame::Input { data_b64 }, CommandInput::Terminal)
+            | (PtyClientFrame::ExecStdin { data_b64 }, CommandInput::Stream) => {
+                let Some(data) = wire::base64_decode(&data_b64) else {
+                    return Some("invalid frame: input is not base64".to_string());
+                };
+                // The guest takes empty data for the end of the input.
+                if data.is_empty() && input == CommandInput::Stream {
+                    continue;
+                }
+                write_input(guest, &data)
+            }
+            (PtyClientFrame::ExecStdinEof, CommandInput::Stream) => {
+                input = CommandInput::Empty;
+                write_input(guest, b"")
+            }
+            _ => continue,
+        };
+    }
+}
+
+/// Pass `data` on to the command. Empty data closes its standard input.
+fn write_input(guest: &mut GuestStream, data: &[u8]) -> io::Result<()> {
+    let payload = wire::input_payload(COMMAND_ID, data);
+    wire::write_frame(guest, wire::MESSAGE_INPUT_DATA, &payload)
 }
 
 enum OutputError {
@@ -742,6 +883,41 @@ fn relay_output(
             ipc::write_message(&mut client, &event).map_err(OutputError::Client)?;
         }
     }
+}
+
+/// A message from fend itself, after the output of a command.
+fn warning_event(warning: &str, tty: bool) -> StreamEvent {
+    // A terminal has one stream, and may be in raw mode.
+    let (stream, line_end) = if tty {
+        (OutputStream::Stdout, "\r\n")
+    } else {
+        (OutputStream::Stderr, "\n")
+    };
+    let line = format!("fend: {warning}{line_end}");
+    StreamEvent::Output {
+        stream,
+        data_b64: wire::base64_encode(line.as_bytes()),
+    }
+}
+
+/// Split `changes` into parts of about `max_len` bytes. There is at least one, which
+/// may be empty.
+fn split_changes(changes: Vec<StagedChange>, max_len: usize) -> Vec<Vec<StagedChange>> {
+    let mut parts = Vec::new();
+    let mut part = Vec::new();
+    let mut len = 0;
+    for change in changes {
+        // With a comma. Changes only consist of strings, so this cannot fail.
+        let change_len = serde_json::to_vec(&change).map_or(0, |json| json.len() + 1);
+        if !part.is_empty() && len + change_len > max_len {
+            parts.push(std::mem::take(&mut part));
+            len = 0;
+        }
+        len += change_len;
+        part.push(change);
+    }
+    parts.push(part);
+    parts
 }
 
 fn refuse(client: &mut UnixStream, reason: impl fmt::Display) -> io::Result<()> {
@@ -830,6 +1006,7 @@ mod tests {
     use crate::egress::{AuditDecision, EgressAuditEvent};
     use crate::ipc::{VmState, VmStats};
     use crate::policy::NetworkMode;
+    use crate::storage::staged::ChangeKind;
     use std::sync::Barrier;
 
     struct TestDir(PathBuf);
@@ -930,6 +1107,44 @@ mod tests {
             let error = run(DaemonConfig::new(socket_path, state_dir)).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
+        let mut config = DaemonConfig::new(dir.0.join("daemon.sock"), dir.0.clone());
+        config.home_dir = "home".into();
+        let error = run(config).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn staged_changes_are_split_into_messages_that_fit() {
+        let change = |index: usize| StagedChange {
+            path: format!("{index}-{}", "\u{1}".repeat(50)),
+            kind: ChangeKind::Added,
+            detail: None,
+        };
+        // Clients wait for at least one message.
+        assert_eq!(split_changes(Vec::new(), 1000), [[]]);
+
+        // Each takes more than 300 bytes, as control characters are escaped.
+        let changes: Vec<_> = (0..10).map(change).collect();
+        let parts = split_changes(changes.clone(), 1000);
+        assert!(parts.len() >= 4, "{}", parts.len());
+        for part in &parts {
+            assert!(serde_json::to_vec(part).unwrap().len() <= 1001);
+        }
+        assert_eq!(parts.concat(), changes);
+        // One that is too large is sent all the same.
+        assert_eq!(split_changes(changes.clone(), 1).len(), changes.len());
+    }
+
+    #[test]
+    fn warnings_do_not_mix_with_the_output_unless_on_a_terminal() {
+        for (tty, stream, text) in [
+            (false, OutputStream::Stderr, "fend: careful\n"),
+            (true, OutputStream::Stdout, "fend: careful\r\n"),
+        ] {
+            let data_b64 = wire::base64_encode(text.as_bytes());
+            let expected = StreamEvent::Output { stream, data_b64 };
+            assert_eq!(warning_event("careful", tty), expected);
+        }
     }
 
     #[test]
@@ -965,6 +1180,8 @@ mod tests {
             idle_secs: 0,
             cpus: 1,
             memory_mib: 1,
+            disk_mib: 0,
+            storage_mode: crate::storage::StorageMode::DirectRw,
             egress_stats: None,
             recent_egress_events: (0..MAX_EVENTS as u64).map(event).collect(),
         };

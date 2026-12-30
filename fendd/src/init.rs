@@ -1,6 +1,8 @@
 use crate::auth;
+use crate::cgroup;
 use crate::egress_proxy::{self, Bridge, EgressConfig, PROXY_GUEST_PORT};
 use crate::protocol::base64_decode;
+use crate::storage::{self, StorageConfig};
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -13,16 +15,35 @@ const HOME_DIR: &str = "/home/user";
 const CACHE_DIR: &str = "/home/user/.npm";
 
 /// Identity that owns the home directory.
-const USER_UID: u32 = 1000;
-const USER_GID: u32 = 1000;
+pub const USER_UID: u32 = 1000;
+pub const USER_GID: u32 = 1000;
+
+const MIB: u64 = 1024 * 1024;
+/// Upper bound for /tmp, which is held in memory.
+const MAX_TMP_SIZE: u64 = 256 * MIB;
+/// Size of /tmp if the amount of memory is unknown.
+const DEFAULT_TMP_SIZE: u64 = 64 * MIB;
 
 /// Most entries accepted in `fend.bridges`.
 const MAX_BRIDGES: usize = 16;
 
 /// Guest directories the workspace must never be mounted over or inside of.
 const PROTECTED_PATHS: &[&str] = &[
-    "/etc", "/bin", "/sbin", "/usr", "/lib", "/proc", "/sys", "/dev", "/tmp", "/root", "/opt",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    "/root",
+    "/opt",
     CACHE_DIR,
+    storage::RO_SHARES_DIR,
+    storage::LOWER_DIR,
+    storage::SCRATCH_DIR,
 ];
 
 /// Initialize the guest environment (PID 1 duties). An error means a security
@@ -32,9 +53,13 @@ pub fn initialize() -> io::Result<()> {
     set_hostname("fend");
     set_clock_from_cmdline();
     load_modules();
+    create_own_dirs(Path::new("/"));
+    let storage = StorageConfig::from_kernel()?;
     auth::initialize()?;
     configure_egress_from_cmdline()?;
-    mount_workspace()?;
+    let workspace = resolve_workspace(read_cwd_from_cmdline());
+    storage::mount_workspace(storage.mode, &workspace)?;
+    storage::mount_ro_shares(&storage.ro_shares)?;
     mount_share("tools", TOOLS_DIR, libc::MS_RDONLY)?;
     setup_networking();
     setup_environment();
@@ -71,14 +96,74 @@ fn init_filesystems() {
         }
     }
 
+    let mem_total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| cgroup::parse_mem_total(&meminfo));
+    mount_tmp(mem_total);
+    mount_cgroup();
+    cgroup::initialize(mem_total);
+}
+
+/// Create the directories that fend uses, as minimal root filesystems made from
+/// stock OCI images have none of them. Best effort, like [`init_filesystems`].
+fn create_own_dirs(root: &Path) {
+    for dir in [
+        DEFAULT_WORKSPACE,
+        TOOLS_DIR,
+        HOME_DIR,
+        storage::RO_SHARES_DIR,
+    ] {
+        let path = root.join(dir.trim_start_matches('/'));
+        if let Err(error) = std::fs::create_dir_all(&path) {
+            eprintln!("fendd: {}", with_path("create", &path, error));
+        }
+    }
+}
+
+/// Mount a size-limited /tmp. If that fails, /tmp stays on the root disk, where
+/// it can't use up memory either.
+fn mount_tmp(mem_total: Option<u64>) {
     std::fs::create_dir_all("/tmp").ok();
+    let flags = libc::MS_NOSUID | libc::MS_NODEV;
+    let options = tmp_options(mem_total);
+    if let Err(error) = mount_with_data("tmpfs", "/tmp", "tmpfs", flags, &options) {
+        eprintln!("fendd: {error}");
+    }
+}
+
+fn tmp_options(mem_total: Option<u64>) -> String {
+    let size = mem_total.map_or(DEFAULT_TMP_SIZE, |total| (total / 4).min(MAX_TMP_SIZE));
+    format!("size={size},mode=1777")
+}
+
+fn mount_cgroup() {
+    const FSTYPE: &str = "cgroup2";
+    if current_mount_fstype(cgroup::CGROUP_ROOT).as_deref() == Some(FSTYPE) {
+        return;
+    }
+    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if let Err(error) = mount(FSTYPE, cgroup::CGROUP_ROOT, FSTYPE, flags) {
+        eprintln!("fendd: {error}");
+    }
 }
 
 /// Mount a filesystem, unless one of the same type is mounted there already.
-fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong) -> io::Result<()> {
+pub fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong) -> io::Result<()> {
+    mount_with_data(source, target, fstype, flags, "")
+}
+
+/// Like [`mount`], with filesystem-specific options.
+pub fn mount_with_data(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: libc::c_ulong,
+    data: &str,
+) -> io::Result<()> {
     let src = CString::new(source)?;
     let tgt = CString::new(target)?;
     let fst = CString::new(fstype)?;
+    let data = CString::new(data)?;
 
     let ret = unsafe {
         libc::mount(
@@ -86,7 +171,7 @@ fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong) -> io::
             tgt.as_ptr(),
             fst.as_ptr(),
             flags,
-            std::ptr::null(),
+            data.as_ptr().cast(),
         )
     };
 
@@ -228,7 +313,7 @@ fn parse_egress_config(cmdline: &str) -> Result<EgressConfig, String> {
 }
 
 /// Value of a parameter that may be given at most once.
-fn unique_param<'a>(cmdline: &'a str, prefix: &str) -> Result<Option<&'a str>, String> {
+pub fn unique_param<'a>(cmdline: &'a str, prefix: &str) -> Result<Option<&'a str>, String> {
     let mut values = cmdline
         .split_whitespace()
         .filter_map(|param| param.strip_prefix(prefix));
@@ -304,6 +389,24 @@ fn load_modules() {
     }
 }
 
+/// Load overlayfs unless the kernel has it already. Mounting reports a failure.
+pub fn load_overlay() {
+    let is_available = || {
+        std::fs::read_to_string("/proc/filesystems").is_ok_and(|list| {
+            list.lines()
+                .any(|line| line.split_whitespace().next_back() == Some("overlay"))
+        })
+    };
+    if is_available() {
+        return;
+    }
+    // modprobe needs a module index, which not every root filesystem has.
+    modprobe_module("overlay");
+    if !is_available() {
+        load_module("/lib/modules/overlay.ko", "overlay");
+    }
+}
+
 fn modprobe_module(name: &str) -> bool {
     let Some(modprobe) = ["/usr/sbin/modprobe", "/sbin/modprobe", "/bin/modprobe"]
         .into_iter()
@@ -362,29 +465,9 @@ fn load_module(path: &str, name: &str) {
 }
 
 /// Mount the host directory shared as `tag`, creating the mount point.
-fn mount_share(tag: &str, target: &str, flags: libc::c_ulong) -> io::Result<()> {
-    std::fs::create_dir_all(target)
-        .map_err(|error| with_path("create", Path::new(target), error))?;
+pub fn mount_share(tag: &str, target: &str, flags: libc::c_ulong) -> io::Result<()> {
+    std::fs::create_dir_all(target).map_err(|error| with_path("create", target, error))?;
     mount(tag, target, "virtiofs", flags)
-}
-
-/// Mount the project. Must not fail silently: the protection below would then
-/// find nothing to protect.
-fn mount_workspace() -> io::Result<()> {
-    let workspace = resolve_workspace(read_cwd_from_cmdline());
-    mount_share("workspace", &workspace, 0)?;
-    eprintln!("fendd: workspace at {}", workspace);
-
-    // Make the project's .git and .fend.toml read-only inside the sandbox so
-    // malicious code can't rewrite git history/hooks or loosen .fend.toml
-    // sandbox policy (e.g. flipping network mode from off to on) for future runs.
-    for protected in [".git", ".fend.toml"] {
-        let protected_path = Path::new(&workspace).join(protected);
-        if needs_readonly_protection(&protected_path)? {
-            bind_mount_readonly(&protected_path)?;
-        }
-    }
-    Ok(())
 }
 
 /// Mount the package cache. Without it packages are merely downloaded again,
@@ -404,7 +487,7 @@ fn mount_cache() {
 /// Whether a protected workspace entry (.git or .fend.toml) exists and can be
 /// bind-mounted read-only. A symlink is an error: the bind mount would cover
 /// its target and leave the link itself replaceable.
-fn needs_readonly_protection(path: &Path) -> io::Result<bool> {
+pub fn needs_readonly_protection(path: &Path) -> io::Result<bool> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -421,7 +504,7 @@ fn needs_readonly_protection(path: &Path) -> io::Result<bool> {
 
 /// Bind-mount a path over itself read-only. Requires two mount() calls on Linux:
 /// first MS_BIND, then MS_REMOUNT|MS_BIND|MS_RDONLY.
-fn bind_mount_readonly(path: &Path) -> io::Result<()> {
+pub fn bind_mount_readonly(path: &Path) -> io::Result<()> {
     let target = CString::new(path.as_os_str().as_bytes())?;
 
     let bound = unsafe {
@@ -436,13 +519,23 @@ fn bind_mount_readonly(path: &Path) -> io::Result<()> {
     if bound != 0 {
         return Err(with_path("bind-mount", path, io::Error::last_os_error()));
     }
+    remount_readonly(path)
+}
+
+/// Make one mount point read-only. Other mounts of the same filesystem stay
+/// writable.
+pub fn remount_readonly(path: &Path) -> io::Result<()> {
+    let target = CString::new(path.as_os_str().as_bytes())?;
+    // A remount clears the flags it doesn't repeat.
+    let flags =
+        libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID;
 
     let remounted = unsafe {
         libc::mount(
             std::ptr::null(),
             target.as_ptr(),
             std::ptr::null(),
-            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+            flags,
             std::ptr::null(),
         )
     };
@@ -454,10 +547,10 @@ fn bind_mount_readonly(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn with_path(action: &str, path: &Path, error: io::Error) -> io::Error {
+pub fn with_path(action: &str, path: impl AsRef<Path>, error: io::Error) -> io::Error {
     io::Error::new(
         error.kind(),
-        format!("{} {}: {}", action, path.display(), error),
+        format!("{} {}: {}", action, path.as_ref().display(), error),
     )
 }
 
@@ -707,6 +800,20 @@ fn run_quiet(args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn missing_directories_are_created_and_others_kept() {
+        let root = TempDir::new("own-dirs");
+        std::fs::create_dir_all(root.path().join("home/user")).unwrap();
+        std::fs::write(root.path().join("home/user/file"), "x").unwrap();
+        create_own_dirs(root.path());
+        create_own_dirs(root.path());
+        for dir in ["workspace", "opt/tools", "home/user", "mnt/fend-ro"] {
+            assert!(root.path().join(dir).is_dir(), "{dir}");
+        }
+        assert!(root.path().join("home/user/file").exists());
+    }
 
     #[test]
     fn finds_mount_type_for_existing_mount_point() {
@@ -733,6 +840,14 @@ devtmpfs /dev devtmpfs rw,nosuid,size=1234k,nr_inodes=1,mode=755,inode64 0 0\n";
             mount_fstype_from_proc_mounts(mounts, "/workspace dir").as_deref(),
             Some("virtiofs")
         );
+    }
+
+    #[test]
+    fn tmp_is_bounded_by_memory() {
+        assert_eq!(tmp_options(Some(256 * MIB)), "size=67108864,mode=1777");
+        assert_eq!(tmp_options(Some(1024 * MIB)), "size=268435456,mode=1777");
+        assert_eq!(tmp_options(Some(65536 * MIB)), "size=268435456,mode=1777");
+        assert_eq!(tmp_options(None), "size=67108864,mode=1777");
     }
 
     #[test]
@@ -892,6 +1007,9 @@ devtmpfs /dev devtmpfs rw,nosuid,size=1234k,nr_inodes=1,mode=755,inode64 0 0\n";
             "/home/user/.npm/cache",
             "/opt/tools",
             "/usr/bin",
+            "/mnt/scratch/upper",
+            "/mnt/workspace-ro",
+            "/mnt/fend-ro/docs",
         ] {
             assert_eq!(
                 resolve_workspace(Some(bad.into())),

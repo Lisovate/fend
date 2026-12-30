@@ -6,7 +6,7 @@
 //! standard input closes, so the VM never outlives this process.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -18,10 +18,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::capped_log::{self, LogCompletion};
 use super::supervisor::{
     generate_auth_token, prepare_run_dir, prepare_share_source, write_auth_image, SupervisorError,
+    LOG_COMPLETION_TIMEOUT,
 };
-use super::{LaunchError, LaunchRequest, RunningVmHandle, RuntimeArtifacts};
+use super::{LaunchError, LaunchRequest, RunningVmHandle};
 use crate::auth;
 use crate::policy::NetworkMode;
 use crate::tools::{resolve_vz_helper, VZ_HELPER_ENV, VZ_HELPER_NAME};
@@ -60,6 +62,9 @@ pub struct HelperConfig {
     pub initrd_path: PathBuf,
     pub rootfs_path: PathBuf,
     pub auth_img_path: PathBuf,
+    /// Raw disk that the guest can write to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_disk_path: Option<PathBuf>,
     pub cmdline: String,
     pub cpus: u16,
     pub memory_mib: u32,
@@ -90,7 +95,8 @@ pub struct BridgeSpec {
 
 impl HelperConfig {
     /// What the helper is told for `request`. The root filesystem is the VM's
-    /// own copy in the run directory, never the installed one.
+    /// own copy in the run directory, never the installed one or the one that the
+    /// user chose.
     pub fn new(request: &LaunchRequest) -> Result<Self, LaunchError> {
         request.validate()?;
         if request.egress_port.is_some() != request.egress_bridge_sock.is_some() {
@@ -98,12 +104,13 @@ impl HelperConfig {
                 "the egress port and the egress bridge socket must be set together".to_string(),
             ));
         }
-        let artifacts = RuntimeArtifacts::from_runtime_dir(&request.runtime_dir);
+        let artifacts = request.artifacts();
         Ok(Self {
             kernel_path: artifacts.kernel,
             initrd_path: artifacts.initrd,
             rootfs_path: request.run_dir.join("rootfs.img"),
             auth_img_path: auth::image_path(&request.run_dir),
+            data_disk_path: request.data_disk_path.clone(),
             cmdline: request.kernel_cmdline(KERNEL_CMDLINE_PREFIX)?,
             cpus: request.cpus,
             memory_mib: request.memory_mib,
@@ -111,7 +118,7 @@ impl HelperConfig {
                 .shares()
                 .into_iter()
                 .map(|share| ShareSpec {
-                    tag: share.name.to_string(),
+                    tag: share.name,
                     host_path: share.source,
                     read_only: share.readonly,
                 })
@@ -162,8 +169,7 @@ fn launch_with(
 ) -> Result<VzVm, LaunchError> {
     let config = HelperConfig::new(request)?;
     let config_line = config.to_line()?;
-    let artifacts = RuntimeArtifacts::from_runtime_dir(&request.runtime_dir);
-    artifacts.require()?;
+    request.require_files()?;
 
     let log_dir = request.log_dir();
     prepare_run_dir(&request.run_dir, &log_dir)?;
@@ -183,9 +189,10 @@ fn launch_with(
         rootfs: config.rootfs_path,
         auth_image: config.auth_img_path,
         connect_socket: config.vsock_connect_sock,
+        log: None,
         stop_timeout: options.stop_timeout,
     };
-    clone_rootfs(&artifacts.rootfs, &vm.rootfs)
+    clone_rootfs(&request.artifacts().rootfs, &vm.rootfs)
         .map_err(|source| SupervisorError::io("create VM disk", Some(vm.rootfs.clone()), source))?;
     write_auth_image(&vm.auth_image, &vm.auth_token)?;
     vm.start(
@@ -206,6 +213,7 @@ pub struct VzVm {
     rootfs: PathBuf,
     auth_image: PathBuf,
     connect_socket: PathBuf,
+    log: Option<LogCompletion>,
     stop_timeout: Duration,
 }
 
@@ -246,18 +254,21 @@ impl VzVm {
         log: &Path,
         timeout: Duration,
     ) -> Result<(), LaunchError> {
-        let log_file = File::create(log).map_err(|source| {
+        let (log_pipe, log_completion) = capped_log::create(log).map_err(|source| {
             SupervisorError::io("create helper log", Some(log.to_path_buf()), source)
         })?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log_file)
+            .stderr(log_pipe)
             .spawn()
             .map_err(|source| {
                 let program = PathBuf::from(command.get_program());
                 SupervisorError::io("start VM helper", Some(program), source)
             })?;
+        // Holds our copy of the pipe, which has to be closed for the log to end.
+        drop(command);
+        self.log = Some(log_completion);
         let stdout = child.stdout.take();
         let helper = self.helper.insert(child);
 
@@ -274,7 +285,11 @@ impl VzVm {
         let failure = match stdout.map(|stdout| wait_until_ready(stdout, timeout)) {
             Some(Ok(true)) => return Ok(()),
             Some(Err(_)) => format!("did not start the VM within {:.1}s", timeout.as_secs_f64()),
-            Some(Ok(false)) | None => "stopped before the VM was running".to_string(),
+            Some(Ok(false)) | None => {
+                // The log is only complete once the helper is gone.
+                self.stop_helper();
+                "stopped before the VM was running".to_string()
+            }
         };
         let reason = last_line(log).map_or_else(String::new, |line| format!(": {line}"));
         Err(LaunchError::Helper(format!(
@@ -297,6 +312,9 @@ impl VzVm {
             thread::sleep(STOP_POLL_INTERVAL);
         }
         let _ = helper.wait();
+        if let Some(log) = self.log.take() {
+            log.wait(LOG_COMPLETION_TIMEOUT);
+        }
     }
 }
 
@@ -379,8 +397,9 @@ fn clone_file(_source: &Path, _destination: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{bridge, sample_request};
+    use super::super::tests::{bridge, extra_share, sample_request};
     use super::*;
+    use crate::storage::StorageMode;
     use std::os::unix::net::UnixListener;
 
     /// Stands in for the helper: saves its configuration to `config`, reports a
@@ -458,7 +477,8 @@ mod tests {
                 r#""rootfs_path":"/fend/run/rootfs.img","#,
                 r#""auth_img_path":"/fend/run/auth.img","#,
                 r#""cmdline":"console=hvc0 quiet fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZQ== "#,
-                r#"fend.auth=1 fend.egress_port=1028 fend.bridges=5432:2000","#,
+                r#"fend.auth=1 fend.storage=direct-rw fend.egress_port=1028 "#,
+                r#"fend.bridges=5432:2000","#,
                 r#""cpus":4,"memory_mib":4096,"#,
                 r#""shares":["#,
                 r#"{"tag":"workspace","host_path":"/fend/project with spaces","read_only":false},"#,
@@ -487,9 +507,33 @@ mod tests {
             assert_eq!(config["network"], name);
             assert_eq!(config["shares"][0]["host_path"], "/fend/a\nb");
             assert_eq!(config["extra_bridges"], serde_json::json!([]));
+            assert!(config.get("data_disk_path").is_none());
             assert!(config.get("egress_port").is_none());
             assert!(config.get("egress_bridge_sock").is_none());
         }
+    }
+
+    #[test]
+    fn config_carries_disks_and_extra_shares() {
+        let mut request = sample_request(Path::new("/fend"));
+        request.storage_mode = StorageMode::PersistentDisk;
+        request.data_disk_path = Some("/fend/run/data.img".into());
+        request.rootfs_path = Some("/images/root.img".into());
+        request.extra_shares = vec![extra_share("docs", "/docs")];
+        let line = HelperConfig::new(&request).unwrap().to_line().unwrap();
+
+        let config: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(config["data_disk_path"], "/fend/run/data.img");
+        // A copy of the image, which itself is left alone.
+        assert_eq!(config["rootfs_path"], "/fend/run/rootfs.img");
+        assert_eq!(
+            config["shares"],
+            serde_json::json!([
+                {"tag": "cache", "host_path": "/fend/cache", "read_only": false},
+                {"tag": "tools", "host_path": "/fend/tools", "read_only": true},
+                {"tag": "docs", "host_path": "/docs", "read_only": true},
+            ])
+        );
     }
 
     #[test]
@@ -551,6 +595,42 @@ mod tests {
         assert!(fixture.root.join("stopped").exists());
         assert_eq!(fs::read(fixture.root.join("rest")).unwrap(), b"");
         fixture.assert_no_vm_files();
+    }
+
+    #[test]
+    fn a_replacement_root_filesystem_is_only_copied() {
+        let mut fixture = Fixture::new("rootfs");
+        let image = fixture.root.join("my.img");
+        fs::write(&image, "mine").unwrap();
+        fixture.request.rootfs_path = Some(image.clone());
+        // Not needed then.
+        fs::remove_file(fixture.request.runtime_dir.join("rootfs.img")).unwrap();
+
+        let vm = fixture.launch(WELL_BEHAVED, &VzOptions::default()).unwrap();
+        let copy = fixture.request.run_dir.join("rootfs.img");
+        assert_eq!(fs::read(&copy).unwrap(), b"mine");
+        fs::write(&copy, "changed by the guest").unwrap();
+        drop(vm);
+
+        assert!(!copy.exists());
+        assert_eq!(fs::read(&image).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn helper_log_is_limited() {
+        let fixture = Fixture::new("log-limit");
+        let script = r#"
+            head -c 12000000 /dev/zero >&2
+            echo '{"event":"ready"}'
+            cat > /dev/null
+        "#;
+        drop(fixture.launch(script, &VzOptions::default()).unwrap());
+
+        let log = fixture.request.log_dir().join("vz-helper.log");
+        assert_eq!(
+            fs::metadata(log).unwrap().len(),
+            capped_log::MAX_LOG_SIZE as u64
+        );
     }
 
     #[test]

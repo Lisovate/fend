@@ -9,6 +9,8 @@
 //!   being `Exit` or `Error`. Meanwhile the client may send
 //!   [`PtyClientFrame`]s. Closing the connection, even if only for writing,
 //!   ends the command.
+//! - [`Request::StagedDiff`] and [`Request::StagedApply`]:
+//!   [`Response::StagedChanges`], until one of them says that there is no more.
 //! - Everything else: one [`Response`].
 //!
 //! `Response::Error` and `StreamEvent::Error` look the same on the wire, so a
@@ -28,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use crate::backend::ExtraBridgeSpec;
 use crate::egress::{EgressAuditEvent, EgressStats};
 use crate::policy::{EgressPolicy, NetworkMode};
+use crate::storage::staged::StagedChange;
+use crate::storage::{ExtraShare, StorageMode};
 use crate::transport::GuestTransport;
 use crate::wire::OutputStream;
 
@@ -57,6 +61,19 @@ pub struct VmConfig {
     pub ca_cert_path: Option<PathBuf>,
     #[serde(default)]
     pub extra_bridges: Vec<ExtraBridgeSpec>,
+    #[serde(default)]
+    pub storage_mode: StorageMode,
+    /// Size of the data disk, for the storage modes that have one. 0 asks for
+    /// [`DEFAULT_DISK_MIB`](crate::storage::DEFAULT_DISK_MIB).
+    #[serde(default)]
+    pub disk_mib: u64,
+    /// Raw image of a root filesystem to use instead of the one in
+    /// `runtime_dir`. It is never modified.
+    #[serde(default)]
+    pub rootfs_path: Option<PathBuf>,
+    /// More directories for the guest to read.
+    #[serde(default)]
+    pub extra_shares: Vec<ExtraShare>,
     /// Get a VM of its own, which is destroyed at the end of the session. It uses
     /// an empty cache of its own instead of `cache_dir`.
     #[serde(default)]
@@ -73,7 +90,7 @@ pub enum Request {
         version: u32,
         config: VmConfig,
     },
-    /// Run a command without a terminal. Its standard input is empty.
+    /// Run a command without a terminal.
     Exec {
         version: u32,
         vm_id: String,
@@ -82,6 +99,10 @@ pub enum Request {
         env: BTreeMap<String, String>,
         cwd: String,
         timeout_secs: Option<u64>,
+        /// Whether the client sends the standard input, with
+        /// [`PtyClientFrame::ExecStdin`]. Otherwise it is empty.
+        #[serde(default)]
+        stdin: bool,
     },
     /// Run a command on a terminal.
     Pty {
@@ -126,6 +147,25 @@ pub enum Request {
         project: Option<PathBuf>,
         wipe_cache: bool,
     },
+    /// What `StagedApply` would do.
+    StagedDiff {
+        version: u32,
+        vm_id: Option<String>,
+        project: Option<PathBuf>,
+    },
+    /// Make the changes in the project that a VM with [`StorageMode::Staged`] has
+    /// kept to itself. Only one running VM may match every given field.
+    StagedApply {
+        version: u32,
+        vm_id: Option<String>,
+        project: Option<PathBuf>,
+    },
+    /// Move files out of the way that VMs with [`StorageMode::DirectRw`] have
+    /// planted in the project, or in any if there is none given.
+    CheckWorkspace {
+        version: u32,
+        project: Option<PathBuf>,
+    },
     Status {
         version: u32,
     },
@@ -147,19 +187,36 @@ impl Request {
             | Self::Stats { version, .. }
             | Self::Stop { version, .. }
             | Self::Destroy { version, .. }
+            | Self::StagedDiff { version, .. }
+            | Self::StagedApply { version, .. }
+            | Self::CheckWorkspace { version, .. }
             | Self::Status { version }
             | Self::Shutdown { version } => *version,
         }
     }
 }
 
-/// Sent by the client while a command runs. `Exec` only acts on `Signal`.
+/// Sent by the client while a command runs. `Input` and `Resize` are for `Pty`,
+/// `ExecStdin` and `ExecStdinEof` for `Exec` with `stdin`, and `Signal` is for
+/// both. Frames that do not apply are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PtyClientFrame {
-    Input { data_b64: String },
-    Resize { rows: u16, cols: u16 },
-    Signal { signal: i32 },
+    Input {
+        data_b64: String,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Signal {
+        signal: i32,
+    },
+    ExecStdin {
+        data_b64: String,
+    },
+    /// Close the standard input. What follows is ignored.
+    ExecStdinEof,
 }
 
 /// Sent by the daemon while a command runs.
@@ -194,6 +251,17 @@ pub enum Response {
         egress_active: bool,
         /// Host vsock port of that proxy.
         egress_port: Option<u32>,
+        /// What the VM has, which may differ from the request where that left
+        /// the choice to the daemon.
+        #[serde(default)]
+        cpus: u16,
+        #[serde(default)]
+        memory_mib: u32,
+        /// 0 without a data disk.
+        #[serde(default)]
+        disk_mib: u64,
+        #[serde(default)]
+        storage_mode: StorageMode,
     },
     PortForwarded {
         host_port: u16,
@@ -208,6 +276,17 @@ pub enum Response {
     },
     Destroyed {
         count: usize,
+    },
+    StagedChanges {
+        vm_id: String,
+        project: PathBuf,
+        changes: Vec<StagedChange>,
+        /// Whether another message with changes follows.
+        more: bool,
+    },
+    WorkspaceChecked {
+        /// What was found since the last check, for the user to read.
+        warnings: Vec<String>,
     },
     Status {
         vms: Vec<VmStatus>,
@@ -240,6 +319,11 @@ pub struct VmStatus {
     pub idle_secs: u64,
     pub cpus: u16,
     pub memory_mib: u32,
+    /// 0 without a data disk.
+    #[serde(default)]
+    pub disk_mib: u64,
+    #[serde(default)]
+    pub storage_mode: StorageMode,
     pub run_dir: PathBuf,
 }
 
@@ -256,6 +340,11 @@ pub struct VmStats {
     pub idle_secs: u64,
     pub cpus: u16,
     pub memory_mib: u32,
+    /// 0 without a data disk.
+    #[serde(default)]
+    pub disk_mib: u64,
+    #[serde(default)]
+    pub storage_mode: StorageMode,
     /// `None` without an egress proxy.
     pub egress_stats: Option<EgressStats>,
     /// Oldest first. Shortened if the message would get too large.
@@ -370,6 +459,23 @@ pub fn default_state_dir() -> PathBuf {
     state_dir_from(|name| env::var_os(name))
 }
 
+/// Where the daemon keeps what outlives it, such as the disks of projects:
+/// `$FEND_HOME`, or else `$HOME/.fend`. Relative paths do not count.
+pub fn default_home_dir() -> PathBuf {
+    home_dir_from(|name| env::var_os(name))
+}
+
+fn home_dir_from(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let absolute_dir = |name| {
+        var(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute_dir("FEND_HOME")
+        .or_else(|| Some(absolute_dir("HOME")?.join(".fend")))
+        .unwrap_or_else(|| default_run_base(var))
+}
+
 fn socket_path_from(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     match var("FEND_DAEMON_SOCKET") {
         Some(path) => path.into(),
@@ -408,6 +514,7 @@ fn default_run_base(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
 mod tests {
     use super::*;
     use crate::egress::AuditDecision;
+    use crate::storage::staged::ChangeKind;
     use serde_json::json;
     use std::fmt::Debug;
 
@@ -437,6 +544,13 @@ mod tests {
                 host_vsock_port: 2000,
                 host_unix_sock: "/run/pg.sock".into(),
             }],
+            storage_mode: StorageMode::Staged,
+            disk_mib: 1024,
+            rootfs_path: Some("/images/root.img".into()),
+            extra_shares: vec![ExtraShare {
+                tag: "docs".into(),
+                host_path: "/docs".into(),
+            }],
             isolated: true,
             epoch: 12345,
         }
@@ -465,6 +579,7 @@ mod tests {
                     env: env.clone(),
                     cwd: "/workspace".into(),
                     timeout_secs: Some(60),
+                    stdin: true,
                 },
             ),
             (
@@ -516,9 +631,32 @@ mod tests {
                 "destroy",
                 Request::Destroy {
                     version,
-                    vm_id: Some(vm_id),
+                    vm_id: Some(vm_id.clone()),
                     project: None,
                     wipe_cache: true,
+                },
+            ),
+            (
+                "staged_diff",
+                Request::StagedDiff {
+                    version,
+                    vm_id: Some(vm_id),
+                    project: None,
+                },
+            ),
+            (
+                "staged_apply",
+                Request::StagedApply {
+                    version,
+                    vm_id: None,
+                    project: Some("/p".into()),
+                },
+            ),
+            (
+                "check_workspace",
+                Request::CheckWorkspace {
+                    version,
+                    project: Some("/p".into()),
                 },
             ),
             ("status", Request::Status { version }),
@@ -546,6 +684,8 @@ mod tests {
             idle_secs: 0,
             cpus: 2,
             memory_mib: 2048,
+            disk_mib: 1024,
+            storage_mode: StorageMode::PersistentDisk,
             egress_stats: Some(EgressStats {
                 denied: 1,
                 ..EgressStats::default()
@@ -572,6 +712,8 @@ mod tests {
             idle_secs: 0,
             cpus: 2,
             memory_mib: 2048,
+            disk_mib: 0,
+            storage_mode: StorageMode::DirectRw,
             run_dir: "/run/vm-1".into(),
         };
         for response in [
@@ -583,6 +725,10 @@ mod tests {
                 auth_token: "ab".repeat(32),
                 egress_active: true,
                 egress_port: Some(1028),
+                cpus: 2,
+                memory_mib: 2048,
+                disk_mib: 1024,
+                storage_mode: StorageMode::Staged,
             },
             Response::PortForwarded {
                 host_port: 4000,
@@ -592,6 +738,26 @@ mod tests {
             Response::Stats { vms: vec![stats] },
             Response::Stopped { count: 1 },
             Response::Destroyed { count: 2 },
+            Response::StagedChanges {
+                vm_id: "vm-1".into(),
+                project: "/p".into(),
+                changes: vec![
+                    StagedChange {
+                        path: "a".into(),
+                        kind: ChangeKind::Added,
+                        detail: None,
+                    },
+                    StagedChange {
+                        path: ".git".into(),
+                        kind: ChangeKind::Blocked,
+                        detail: Some("no".into()),
+                    },
+                ],
+                more: true,
+            },
+            Response::WorkspaceChecked {
+                warnings: vec!["planted".into()],
+            },
             Response::Status { vms: vec![status] },
             Response::ShuttingDown,
             Response::Error {
@@ -618,6 +784,16 @@ mod tests {
             (
                 PtyClientFrame::Signal { signal: 2 },
                 json!({"kind": "signal", "signal": 2}),
+            ),
+            (
+                PtyClientFrame::ExecStdin {
+                    data_b64: "ZmVuZA==".into(),
+                },
+                json!({"kind": "exec_stdin", "data_b64": "ZmVuZA=="}),
+            ),
+            (
+                PtyClientFrame::ExecStdinEof,
+                json!({"kind": "exec_stdin_eof"}),
             ),
         ] {
             round_trip(&frame);
@@ -665,6 +841,16 @@ mod tests {
         assert_eq!(config.egress_policy, EgressPolicy::default());
         assert_eq!(config.egress_proxy_sock, None);
         assert!(!config.isolated);
+        assert_eq!(config.storage_mode, StorageMode::DirectRw);
+        assert_eq!((config.disk_mib, config.rootfs_path), (0, None));
+        assert!(config.extra_shares.is_empty());
+
+        let exec: Request = serde_json::from_value(json!({
+            "kind": "exec", "version": 3, "vm_id": "vm-1", "cmd": "true", "args": [],
+            "env": {}, "cwd": "/", "timeout_secs": null,
+        }))
+        .unwrap();
+        assert!(matches!(exec, Request::Exec { stdin: false, .. }));
     }
 
     #[test]
@@ -715,6 +901,21 @@ mod tests {
         let unusable = [("XDG_RUNTIME_DIR", ""), ("FEND_HOME", ""), ("HOME", "")];
         for vars in [&unusable[..], &[]] {
             assert!(state_dir_from(env_of(vars)).starts_with("/tmp"));
+        }
+    }
+
+    #[test]
+    fn the_home_directory_is_not_a_temporary_one() {
+        let home = ("HOME", "/home/u");
+        let xdg = ("XDG_RUNTIME_DIR", "/run/user/1000");
+        for (vars, expected) in [
+            (&[xdg, home][..], "/home/u/.fend"),
+            (&[xdg, home, ("FEND_HOME", "/fend")], "/fend"),
+            (&[home, ("FEND_HOME", "./fend")], "/home/u/.fend"),
+            // There is no better place then.
+            (&[xdg, ("HOME", "")], "/run/user/1000/fend"),
+        ] {
+            assert_eq!(home_dir_from(env_of(vars)), PathBuf::from(expected));
         }
     }
 

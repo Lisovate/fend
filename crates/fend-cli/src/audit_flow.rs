@@ -12,6 +12,7 @@ use std::error::Error;
 use std::fmt;
 
 use fend_audit::{AuditError, AuditReport, InstallIntent, PackageManager, Severity};
+use fend_core::storage::StorageMode;
 
 use crate::env_file::redact_args;
 
@@ -33,6 +34,8 @@ pub enum InstallError {
     Unsupported(PackageManager),
     /// The packages might end up where the audit does not look.
     OtherDirectory,
+    /// The packages end up on a disk that only the VM can read.
+    OnVmDisk(StorageMode),
     /// Says nothing about the packages.
     Incomplete(AuditError),
     Blocked {
@@ -58,6 +61,13 @@ impl fmt::Display for InstallError {
                 f,
                 "installs outside of the workspace, such as global ones, cannot be audited; \
                  use --no-audit to install without an audit"
+            ),
+            Self::OnVmDisk(mode) => write!(
+                f,
+                "installs with --storage {} cannot be audited, because the packages are only \
+                 visible in the VM; use --storage direct-rw, or --no-audit to install without \
+                 an audit",
+                mode.as_str()
             ),
             Self::Incomplete(error) => write!(
                 f,
@@ -85,7 +95,11 @@ pub struct AuditedInstall {
 
 impl AuditedInstall {
     /// Fails if the install cannot be audited.
-    pub fn new(intent: &InstallIntent) -> Result<Self, InstallError> {
+    pub fn new(intent: &InstallIntent, storage: StorageMode) -> Result<Self, InstallError> {
+        // The audit would look at what the project had before, and pass.
+        if storage.uses_disk() {
+            return Err(InstallError::OnVmDisk(storage));
+        }
         let fetch = intent
             .fetch_command()
             .ok_or(InstallError::Unsupported(intent.package_manager()))?;
@@ -168,7 +182,18 @@ mod tests {
     }
 
     fn install(command: &str) -> Result<AuditedInstall, InstallError> {
-        AuditedInstall::new(&parse_install_intent(&words(command)).unwrap())
+        let intent = parse_install_intent(&words(command)).unwrap();
+        AuditedInstall::new(&intent, StorageMode::DirectRw)
+    }
+
+    #[test]
+    fn installs_that_the_host_cannot_see_are_refused() {
+        let intent = parse_install_intent(&words("npm install")).unwrap();
+        for mode in [StorageMode::PersistentDisk, StorageMode::Staged] {
+            let error = AuditedInstall::new(&intent, mode).unwrap_err().to_string();
+            assert!(error.contains(mode.as_str()), "{error}");
+            assert!(error.contains("--no-audit"), "{error}");
+        }
     }
 
     /// Records what happens, in order.

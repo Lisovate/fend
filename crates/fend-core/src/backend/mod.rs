@@ -14,11 +14,13 @@ pub mod macos_vz;
 pub mod supervisor;
 
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::policy::NetworkMode;
+use crate::storage::{ExtraShare, StorageMode};
 use crate::transport::GuestTransport;
 use crate::wire::base64_encode;
 
@@ -46,7 +48,7 @@ pub struct ExtraBridgeSpec {
 /// Everything a backend needs to start a VM. All paths must be absolute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
-    /// Shared with the guest read-write as its workspace.
+    /// Shared with the guest as its workspace, as `storage_mode` says.
     pub project: PathBuf,
     /// Holds the kernel, initrd and root filesystem.
     pub runtime_dir: PathBuf,
@@ -58,6 +60,14 @@ pub struct LaunchRequest {
     pub guest_workspace: String,
     pub cpus: u16,
     pub memory_mib: u32,
+    pub storage_mode: StorageMode,
+    /// Used instead of the root filesystem in `runtime_dir`, and never modified.
+    pub rootfs_path: Option<PathBuf>,
+    /// Raw disk that the guest can write to. Required by the storage modes that
+    /// use a disk.
+    pub data_disk_path: Option<PathBuf>,
+    /// More directories to share with the guest read-only.
+    pub extra_shares: Vec<ExtraShare>,
     pub network: NetworkMode,
     /// Host vsock port of the egress proxy. Required for
     /// [`NetworkMode::Proxy`], not allowed for [`NetworkMode::Off`].
@@ -169,24 +179,63 @@ impl RuntimeArtifacts {
 /// A host directory that the guest mounts by `name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
-    pub name: &'static str,
+    pub name: String,
     pub source: PathBuf,
     /// Enforced by the host, whatever the guest's mount options are.
     pub readonly: bool,
+    /// Whether this is one of [`LaunchRequest::extra_shares`].
+    pub is_extra: bool,
 }
 
 impl LaunchRequest {
-    fn shares(&self) -> [Share; 3] {
-        let share = |name, source: &Path, readonly| Share {
-            name,
+    fn shares(&self) -> Vec<Share> {
+        let share = |name: &str, source: &Path, readonly| Share {
+            name: name.to_string(),
             source: source.to_path_buf(),
             readonly,
+            is_extra: false,
         };
-        [
-            share("workspace", &self.project, false),
-            share("cache", &self.cache_dir, false),
-            share("tools", &self.tools_dir, true),
-        ]
+        let workspace = match self.storage_mode {
+            StorageMode::DirectRw => Some(share("workspace", &self.project, false)),
+            StorageMode::Staged => Some(share("workspace", &self.project, true)),
+            StorageMode::PersistentDisk => None,
+        };
+        let extra = self.extra_shares.iter().map(|extra| Share {
+            is_extra: true,
+            ..share(&extra.tag, &extra.host_path, true)
+        });
+        workspace
+            .into_iter()
+            .chain([
+                share("cache", &self.cache_dir, false),
+                share("tools", &self.tools_dir, true),
+            ])
+            .chain(extra)
+            .collect()
+    }
+
+    /// The files that the VM boots from.
+    fn artifacts(&self) -> RuntimeArtifacts {
+        let mut artifacts = RuntimeArtifacts::from_runtime_dir(&self.runtime_dir);
+        if let Some(rootfs) = &self.rootfs_path {
+            artifacts.rootfs.clone_from(rootfs);
+        }
+        artifacts
+    }
+
+    /// Fail if a file that the VM needs is missing or cannot be used.
+    fn require_files(&self) -> Result<(), LaunchError> {
+        for (name, path) in [
+            ("root filesystem", &self.rootfs_path),
+            ("data disk", &self.data_disk_path),
+        ] {
+            if let Some(path) = path {
+                require_readable_file(path).map_err(|problem| {
+                    LaunchError::InvalidRequest(format!("{name} {}: {problem}", path.display()))
+                })?;
+            }
+        }
+        self.artifacts().require()
     }
 
     fn log_dir(&self) -> PathBuf {
@@ -213,6 +262,7 @@ impl LaunchRequest {
                 self.guest_workspace
             ));
         }
+        let extra_dirs = self.extra_shares.iter().map(|share| &share.host_path);
         let bridge_socks = self.extra_bridges.iter().map(|b| &b.host_unix_sock);
         let paths = [
             &self.project,
@@ -223,13 +273,46 @@ impl LaunchRequest {
         ];
         if let Some(path) = paths
             .into_iter()
+            .chain(&self.rootfs_path)
+            .chain(&self.data_disk_path)
+            .chain(extra_dirs)
             .chain(&self.egress_bridge_sock)
             .chain(bridge_socks)
             .find(|path| !is_usable_path(path))
         {
             return Some(format!("{path:?} is not an absolute UTF-8 path"));
         }
-        self.find_network_problem()
+        self.find_storage_problem()
+            .or_else(|| self.find_network_problem())
+    }
+
+    fn find_storage_problem(&self) -> Option<String> {
+        if self.storage_mode.uses_disk() && self.data_disk_path.is_none() {
+            return Some(format!(
+                "storage mode {} requires a data disk",
+                self.storage_mode.as_str()
+            ));
+        }
+        if let Some(rootfs) = &self.rootfs_path {
+            // Files there are replaced and removed along with the VM.
+            if rootfs.starts_with(&self.run_dir) {
+                return Some(format!(
+                    "root filesystem {} is in the VM's run directory",
+                    rootfs.display()
+                ));
+            }
+        }
+        let mut tags = Vec::new();
+        for ExtraShare { tag, .. } in &self.extra_shares {
+            if let Err(problem) = ExtraShare::check_tag(tag) {
+                return Some(problem);
+            }
+            if tags.contains(&tag) {
+                return Some(format!("share tag {tag:?} is used twice"));
+            }
+            tags.push(tag);
+        }
+        None
     }
 
     fn find_network_problem(&self) -> Option<String> {
@@ -279,9 +362,10 @@ impl LaunchRequest {
     /// `prefix` followed by the settings the guest agent reads.
     fn kernel_cmdline(&self, prefix: &str) -> Result<String, LaunchError> {
         let mut cmdline = format!(
-            "{prefix} fend.epoch={} fend.cwd={} fend.auth=1",
+            "{prefix} fend.epoch={} fend.cwd={} fend.auth=1 fend.storage={}",
             self.epoch,
-            base64_encode(self.guest_workspace.as_bytes())
+            base64_encode(self.guest_workspace.as_bytes()),
+            self.storage_mode.as_str()
         );
         if let Some(port) = self.egress_port {
             cmdline.push_str(&format!(" fend.egress_port={port}"));
@@ -294,13 +378,35 @@ impl LaunchRequest {
                 .collect();
             cmdline.push_str(&format!(" fend.bridges={}", bridges.join(",")));
         }
+        if !self.extra_shares.is_empty() {
+            let tags: Vec<_> = self.extra_shares.iter().map(|share| &share.tag).collect();
+            let json = serde_json::json!(tags).to_string();
+            cmdline.push_str(&format!(
+                " fend.ro_shares={}",
+                base64_encode(json.as_bytes())
+            ));
+        }
         if cmdline.len() > MAX_KERNEL_CMDLINE {
             return Err(LaunchError::InvalidRequest(
-                "the guest workspace path is too long".to_string(),
+                "the guest workspace path is too long, or there are too many extra shares"
+                    .to_string(),
             ));
         }
         Ok(cmdline)
     }
+}
+
+/// The problem with using `path` as a disk image, if there is one.
+fn require_readable_file(path: &Path) -> Result<(), String> {
+    // Opening something else, such as a FIFO, could block.
+    match path.metadata() {
+        Ok(metadata) if !metadata.is_file() => return Err("not a regular file".to_string()),
+        Ok(_) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    File::open(path)
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 fn is_usable_path(path: &Path) -> bool {
@@ -324,12 +430,23 @@ mod tests {
             guest_workspace: "/workspace".to_string(),
             cpus: 4,
             memory_mib: 4096,
+            storage_mode: StorageMode::DirectRw,
+            rootfs_path: None,
+            data_disk_path: None,
+            extra_shares: Vec::new(),
             network: NetworkMode::Off,
             egress_port: None,
             egress_bridge_sock: None,
             extra_bridges: Vec::new(),
             cid: Some(42),
             epoch: 12345,
+        }
+    }
+
+    pub(super) fn extra_share(tag: &str, path: &str) -> ExtraShare {
+        ExtraShare {
+            tag: tag.to_string(),
+            host_path: path.into(),
         }
     }
 
@@ -350,7 +467,7 @@ mod tests {
     #[test]
     fn requests_the_guest_would_refuse_are_rejected() {
         type Change = fn(&mut LaunchRequest);
-        let cases: [(Change, &str); 17] = [
+        let cases: [(Change, &str); 24] = [
             (|r| r.cpus = 0, "CPU count"),
             (|r| r.memory_mib = 0, "memory size"),
             (|r| r.guest_workspace.clear(), "guest workspace"),
@@ -363,6 +480,28 @@ mod tests {
             (
                 |r| r.egress_bridge_sock = Some("x.sock".into()),
                 "absolute UTF-8",
+            ),
+            (|r| r.rootfs_path = Some("x.img".into()), "absolute UTF-8"),
+            (|r| r.data_disk_path = Some("x".into()), "absolute UTF-8"),
+            (
+                |r| r.rootfs_path = Some(r.run_dir.join("rootfs.img")),
+                "in the VM's run directory",
+            ),
+            (
+                |r| r.extra_shares = vec![extra_share("docs", "docs")],
+                "absolute UTF-8",
+            ),
+            (
+                |r| r.storage_mode = StorageMode::Staged,
+                "staged requires a data disk",
+            ),
+            (
+                |r| r.extra_shares = vec![extra_share("tools", "/docs")],
+                "reserved",
+            ),
+            (
+                |r| r.extra_shares = vec![extra_share("a", "/a"), extra_share("a", "/b")],
+                "\"a\" is used twice",
             ),
             (|r| r.egress_port = Some(1028), "\"off\" does not allow"),
             (|r| r.network = NetworkMode::Proxy, "requires an egress"),
@@ -439,7 +578,8 @@ mod tests {
         request.guest_workspace = "/workspace/project a".to_string();
         assert_eq!(
             request.kernel_cmdline("quiet").unwrap(),
-            "quiet fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZS9wcm9qZWN0IGE= fend.auth=1"
+            "quiet fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZS9wcm9qZWN0IGE= fend.auth=1 \
+             fend.storage=direct-rw"
         );
 
         request.egress_port = Some(1028);
@@ -447,9 +587,80 @@ mod tests {
         assert!(request
             .kernel_cmdline("quiet")
             .unwrap()
-            .ends_with(" fend.auth=1 fend.egress_port=1028 fend.bridges=5432:2000,6379:2001"));
+            .ends_with(" fend.egress_port=1028 fend.bridges=5432:2000,6379:2001"));
 
         request.guest_workspace = format!("/{}", "a".repeat(2000));
         assert!(request.kernel_cmdline("quiet").is_err());
+    }
+
+    #[test]
+    fn kernel_cmdline_carries_the_storage_settings() {
+        let mut request = sample_request(Path::new("/fend"));
+        let common = "quiet fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZQ== fend.auth=1";
+        for (mode, expected) in [
+            (StorageMode::DirectRw, "fend.storage=direct-rw"),
+            (StorageMode::PersistentDisk, "fend.storage=persistent-disk"),
+            (StorageMode::Staged, "fend.storage=staged"),
+        ] {
+            request.storage_mode = mode;
+            assert_eq!(
+                request.kernel_cmdline("quiet").unwrap(),
+                format!("{common} {expected}")
+            );
+        }
+
+        request.extra_shares = vec![extra_share("docs", "/d"), extra_share("a_B-1", "/a")];
+        // The base64 form of ["docs","a_B-1"].
+        assert_eq!(
+            request.kernel_cmdline("quiet").unwrap(),
+            format!("{common} fend.storage=staged fend.ro_shares=WyJkb2NzIiwiYV9CLTEiXQ==")
+        );
+
+        request.extra_shares = (0..60)
+            .map(|n| extra_share(&format!("{n:032}"), "/d"))
+            .collect();
+        assert!(request.kernel_cmdline("quiet").is_err());
+    }
+
+    #[test]
+    fn storage_modes_decide_how_the_workspace_is_shared() {
+        for (mode, expected) in [
+            (StorageMode::DirectRw, Some(false)),
+            (StorageMode::Staged, Some(true)),
+            (StorageMode::PersistentDisk, None),
+        ] {
+            let mut request = sample_request(Path::new("/fend"));
+            request.storage_mode = mode;
+            request.extra_shares = vec![extra_share("docs", "/docs")];
+            let shares = request.shares();
+            let readonly = |name: &str| {
+                let share = shares.iter().find(|share| share.name == name);
+                share.map(|share| share.readonly)
+            };
+            assert_eq!(readonly("workspace"), expected, "{mode:?}");
+            assert_eq!(readonly("cache"), Some(false));
+            assert_eq!(readonly("tools"), Some(true));
+            assert_eq!(readonly("docs"), Some(true));
+        }
+    }
+
+    #[test]
+    fn disk_images_must_be_readable_files() {
+        let mut request = sample_request(Path::new("/fend"));
+        for (path, expected) in [
+            ("/nonexistent/x.img", "No such file"),
+            ("/", "not a regular file"),
+            ("/dev/null", "not a regular file"),
+        ] {
+            request.rootfs_path = Some(path.into());
+            let error = request.require_files().unwrap_err().to_string();
+            assert!(error.contains("root filesystem"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+        // With a usable replacement, only the kernel and the initrd are missing.
+        request.rootfs_path = Some(std::env::current_exe().unwrap());
+        assert_eq!(request.artifacts().rootfs, std::env::current_exe().unwrap());
+        let error = request.require_files().unwrap_err();
+        assert!(matches!(error, LaunchError::MissingRequirement(_)));
     }
 }

@@ -7,13 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth;
+use crate::storage::staged::{ExportCollector, StagedExport};
 use crate::transport::{GuestStream, GuestTransport};
 
 /// Guest port for running commands.
@@ -37,12 +38,19 @@ pub const MESSAGE_INPUT_DATA: u8 = 7;
 pub const MESSAGE_WINDOW_SIZE: u8 = 8;
 pub const MESSAGE_NETWORK_EVENT: u8 = 9;
 pub const MESSAGE_INSTALL_CA_CERT: u8 = 10;
+/// Asks for the staged changes. The guest answers with entries, each file's
+/// followed by its content as raw data.
+pub const MESSAGE_STAGED_EXPORT: u8 = 11;
+pub const MESSAGE_STAGED_ENTRY: u8 = 12;
+pub const MESSAGE_STAGED_DATA: u8 = 13;
 pub const MESSAGE_AUTH: u8 = 15;
 
 /// Each connection runs exactly one command, so its id is fixed.
 pub const COMMAND_ID: u64 = 1;
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+/// For a guest that sends just enough to avoid the timeout of each step.
+const MAX_EXPORT_TIME: Duration = Duration::from_secs(30 * 60);
 const FORWARD_PREAMBLE_LEN: usize = auth::TOKEN_HEX_LEN + 2;
 
 #[derive(Debug)]
@@ -316,6 +324,59 @@ fn install_ca_cert_on(
     read_ready_or(&mut stream, "guest agent rejected the CA certificate")
 }
 
+/// Get the staged changes of a running guest. `timeout` applies to each step, so
+/// that large changes are not a problem but a guest that hangs is.
+pub fn export_staged(
+    transport: &GuestTransport,
+    token: &str,
+    collector: ExportCollector,
+    timeout: Duration,
+) -> Result<StagedExport, WireError> {
+    let stream = transport.connect_with_retry(PORT_COMMAND, timeout)?;
+    export_staged_on(stream, token, collector, timeout)
+}
+
+fn export_staged_on(
+    mut stream: GuestStream,
+    token: &str,
+    mut collector: ExportCollector,
+    timeout: Duration,
+) -> Result<StagedExport, WireError> {
+    stream.set_timeout(Some(timeout))?;
+    write_frame(&mut stream, MESSAGE_AUTH, &auth_payload(token))?;
+    read_ready(&mut stream)?;
+    write_frame(&mut stream, MESSAGE_STAGED_EXPORT, b"{}")?;
+    let mut stream = BufReader::new(stream);
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > MAX_EXPORT_TIME {
+            let message = "the guest agent takes too long to send the staged changes";
+            return Err(WireError::Protocol(message.to_string()));
+        }
+        let frame = read_frame(&mut stream).map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => WireError::Protocol(
+                "the guest agent stopped before it had sent all staged changes; if the runtime \
+                 was built by an older fend, update it with `fend setup --rebuild-rootfs`"
+                    .to_string(),
+            ),
+            _ => WireError::Io(error),
+        })?;
+        match frame.kind {
+            MESSAGE_STAGED_ENTRY => {
+                if collector.message(serde_json::from_slice(&frame.payload)?)? {
+                    return Ok(collector.finish());
+                }
+            }
+            MESSAGE_STAGED_DATA => collector.data(&frame.payload)?,
+            other => {
+                return Err(WireError::Protocol(format!(
+                    "unexpected frame type {other}"
+                )));
+            }
+        }
+    }
+}
+
 pub fn is_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -390,6 +451,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::test_dir::TestDir;
     use std::io::Cursor;
     use std::os::unix::net::UnixStream;
 
@@ -496,6 +558,67 @@ mod tests {
         let (result, ..) = install_against_guest(false);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("rejected the CA certificate"), "{error}");
+    }
+
+    /// Run [`export_staged_on`] against a guest that authenticates, sends
+    /// `frames`, and hangs up.
+    fn export_from_guest(
+        frames: &'static [(u8, &'static [u8])],
+    ) -> Result<StagedExport, WireError> {
+        let home = TestDir::new();
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let guest = std::thread::spawn(move || {
+            assert_eq!(read_frame(&mut guest).unwrap().kind, MESSAGE_AUTH);
+            write_frame(&mut guest, MESSAGE_READY, b"{}").unwrap();
+            assert_eq!(read_frame(&mut guest).unwrap().kind, 11);
+            for (kind, payload) in frames {
+                // The host hangs up at the first frame that it does not accept.
+                if write_frame(&mut guest, *kind, payload).is_err() {
+                    break;
+                }
+            }
+        });
+        let collector = ExportCollector::new(home.path()).unwrap();
+        let result = export_staged_on(host.into(), "token", collector, Duration::from_secs(10));
+        guest.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn staged_changes_are_received() {
+        let export = export_from_guest(&[
+            (12, br#"{"kind":"file","path":"a","mode":420,"size":5}"#),
+            (13, b"he"),
+            (13, b"llo"),
+            (12, br#"{"kind":"end","entries":1}"#),
+        ]);
+        let workspace = TestDir::new();
+        export.unwrap().apply(workspace.path()).unwrap();
+        let content = std::fs::read(workspace.path().join("a")).unwrap();
+        assert_eq!(content, b"hello");
+    }
+
+    #[test]
+    fn incomplete_exports_are_errors() {
+        const FILE: (u8, &[u8]) = (12, br#"{"kind":"file","path":"a","mode":420,"size":5}"#);
+        const END: (u8, &[u8]) = (12, br#"{"kind":"end","entries":1}"#);
+        for (frames, expected) in [
+            (&[] as &'static [(u8, &'static [u8])], "older fend"),
+            (&[FILE, (13, b"hello")], "older fend"),
+            (&[FILE, (13, b"he"), END], "incomplete"),
+            (&[FILE, (13, b"hello!"), END], "another size"),
+            (&[FILE, (13, b"")], "another size"),
+            (&[END], "entries are missing"),
+            (&[(3, b"{}")], "unexpected frame type 3"),
+            (&[(12, b"{}")], "kind"),
+            (
+                &[(12, br#"{"kind":"error","message":"disk is broken"}"#)],
+                "disk is broken",
+            ),
+        ] {
+            let error = export_from_guest(frames).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

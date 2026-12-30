@@ -67,7 +67,53 @@ final class HelperConfigTests: XCTestCase {
         XCTAssertNil(config.egressPort)
         XCTAssertNil(config.egressBridgeSock)
         XCTAssertNil(config.consoleLogPath)
+        XCTAssertNil(config.dataDiskPath)
         XCTAssertTrue(config.bridges.isEmpty)
+    }
+
+    func testDataDisk() throws {
+        let json = sampleJSON.replacingOccurrences(
+            of: "\"cmdline\"", with: "\"data_disk_path\": \"/run/data.img\", \"cmdline\""
+        )
+        let config = try HelperConfig.decode(Data(json.utf8))
+        XCTAssertEqual(config.dataDiskPath, "/run/data.img")
+        XCTAssertEqual(try HelperConfig.decode(JSONEncoder().encode(config)), config)
+    }
+
+    func testWorkspaceShareIsOptional() throws {
+        let config = try sampleConfig {
+            $0.cmdline += " fend.storage=persistent-disk"
+            $0.dataDiskPath = "/run/data.img"
+            $0.shares.removeAll { $0.tag == "workspace" }
+        }
+        XCTAssertNoThrow(try config.validate())
+        XCTAssertEqual(config.shares.map(\.tag), ["tools"])
+    }
+
+    func testExtraReadOnlyShares() throws {
+        func addShares(_ config: inout HelperConfig, upTo count: Int) {
+            for index in config.shares.count..<count {
+                var share = config.shares[1]
+                share.tag = "Extra_\(index)-ro"
+                share.hostPath = "/Users/me/extra \(index)"
+                config.shares.append(share)
+            }
+        }
+        let config = try sampleConfig { addShares(&$0, upTo: 16) }
+        let decoded = try HelperConfig.decode(JSONEncoder().encode(config))
+        XCTAssertEqual(decoded.shares, config.shares)
+        XCTAssertEqual(decoded.shares.count, 16)
+        XCTAssertTrue(decoded.shares.dropFirst().allSatisfy(\.readOnly))
+
+        try assertInvalid("at most 16 shares") { addShares(&$0, upTo: 17) }
+        try assertInvalid("host_path of share 'Extra_2-ro'") {
+            addShares(&$0, upTo: 3)
+            $0.shares[2].hostPath = "extra"
+        }
+        try assertInvalid("duplicate share tag 'Extra_2-ro'") {
+            addShares(&$0, upTo: 4)
+            $0.shares[3].tag = "Extra_2-ro"
+        }
     }
 
     func testRejectsUnknownNetworkModeAndMissingFields() {
@@ -120,6 +166,7 @@ final class HelperConfigTests: XCTestCase {
             try assertInvalid("initrd_path") { $0.initrdPath = path }
             try assertInvalid("rootfs_path") { $0.rootfsPath = path }
             try assertInvalid("auth_img_path") { $0.authImgPath = path }
+            try assertInvalid("data_disk_path") { $0.dataDiskPath = path }
             try assertInvalid("vsock_connect_sock") { $0.vsockConnectSock = path }
             try assertInvalid("console_log_path") { $0.consoleLogPath = path }
             try assertInvalid("host_path") { $0.shares[0].hostPath = path }
@@ -131,8 +178,10 @@ final class HelperConfigTests: XCTestCase {
 
     func testRejectsBadOrDuplicateTagsAndPorts() throws {
         try assertInvalid("duplicate share tag") { $0.shares[1].tag = "workspace" }
-        try assertInvalid("bytes long") { $0.shares[0].tag = "" }
-        try assertInvalid("bytes long") { $0.shares[0].tag = String(repeating: "t", count: 37) }
+        for tag in ["", "..", "a/b", "a b", "a.b", "tag\n", "nul\0", "ö", String(repeating: "t", count: 33)] {
+            try assertInvalid("1 to 32 characters") { $0.shares[0].tag = tag }
+        }
+        XCTAssertNoThrow(try sampleConfig { $0.shares[0].tag = String(repeating: "t", count: 32) }.validate())
         try assertInvalid("duplicate bridge") { $0.extraBridges.append($0.extraBridges[0]) }
         try assertInvalid("duplicate bridge") { $0.extraBridges[0].vsockPort = 1028 }
         try assertInvalid("invalid vsock port") { $0.extraBridges[0].vsockPort = 0 }

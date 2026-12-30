@@ -1,6 +1,10 @@
 mod auth;
 mod ca_cert;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod cgroup;
 mod connection;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod disks;
 mod egress_proxy;
 mod port_forward;
 mod port_monitor;
@@ -18,6 +22,10 @@ mod test_support;
 mod init;
 #[cfg(target_os = "linux")]
 mod network_monitor;
+#[cfg(target_os = "linux")]
+mod staged;
+#[cfg(target_os = "linux")]
+mod storage;
 
 #[cfg(not(target_os = "linux"))]
 mod init {
@@ -32,6 +40,12 @@ mod init {
 #[cfg(not(target_os = "linux"))]
 mod network_monitor {
     pub fn start() {}
+}
+#[cfg(not(target_os = "linux"))]
+mod staged {
+    pub fn export(_host: &mut impl std::io::Write) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 fn main() {

@@ -3,30 +3,40 @@ name: Release
 # Triggered on annotated tag push (e.g., v0.1.0-alpha.1). In order:
 #
 #   1. check-version              tag, package versions and npm dist-tag
-#   2. build-runtime-darwin-arm64 guest runtime bundle for macOS
+#   2. build-runtime              guest runtime bundles, one job per target:
+#                                 darwin-arm64 and linux-x86_64
 #   3. build-linux-x64            Linux x64 binaries
 #      build-darwin-arm64         signed + notarized macOS binaries
-#                                 Both have the runtime bundle's URL and
-#                                 SHA256 baked in.
-#   4. github-release             GitHub release with the bundle and binaries
+#                                 Each has the URL and SHA256s of the runtime
+#                                 bundle for its own target baked in.
+#   4. github-release             GitHub release with the bundles and binaries
 #   5. publish-npm                macOS and root npm packages
 #
-# npm goes last: the macOS fend downloads the runtime bundle from the GitHub
-# release on first run, so the release must exist before anyone can install.
+# Started by hand (Actions → Release → Run workflow), it is a dry run: jobs 1 to
+# 3 build the version in package.json, and nothing is published or attested.
 #
-# Linux npm publishing is PAUSED: @fendsh/cli-linux-x64 does not work without
-# a prebuilt runtime bundle. The Linux binaries are still built and attached to
-# the GitHub release. npm skips the missing optional dependency on install.
+# Without the Apple secrets below, as in a fork, the macOS binaries are signed
+# ad hoc. They then run only where Gatekeeper does not check them, so jobs 4 and
+# 5 are skipped. A tag in Lisovate/fend itself fails instead of being skipped.
+#
+# npm goes last: fend downloads its runtime bundle from the GitHub release on
+# first run, so the release must exist before anyone can install.
+#
+# Linux npm publishing is PAUSED. The Linux binaries and their runtime bundle are
+# attached to the GitHub release. To resume, set up Trusted Publishing for
+# @fendsh/cli-linux-x64 (see below) and publish it before the root package. Until
+# then npm skips the missing optional dependency on install.
 #
 # ────────────────────────────────────────────────────────────────────
-# BEFORE FIRST USE — required GitHub secrets (Settings → Secrets → Actions):
+# BEFORE FIRST USE — GitHub secrets that a release needs, all five of them
+# (Settings → Secrets → Actions; see docs/RELEASING.md):
 #
 #   APPLE_DEVELOPER_ID_CERT_P12_BASE64   base64-encoded P12 export of the
 #                                        Developer ID Application cert
 #                                        (Keychain Access → right-click cert
 #                                         → Export → .p12 → base64 -i cert.p12)
 #   APPLE_DEVELOPER_ID_CERT_P12_PASSWORD password used during P12 export
-#   APPLE_ID                             paweljlisowski@icloud.com
+#   APPLE_ID                             Apple ID that belongs to the team
 #   APPLE_TEAM_ID                        487XSFNFDS
 #   APPLE_APP_SPECIFIC_PASSWORD          appleid.apple.com → Sign-In and
 #                                        Security → App-Specific Passwords
@@ -48,6 +58,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -78,10 +89,11 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          ROOT_VERSION=$(node -p "require('./package.json').version")
-          if [ "$ROOT_VERSION" != "$VERSION" ]; then
-            echo "tag $GITHUB_REF_NAME does not match package.json version $ROOT_VERSION" >&2
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_EVENT_NAME" != "push" ]; then
+            echo "::notice::Dry run of $VERSION: nothing will be published"
+          elif [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json version $VERSION" >&2
             exit 1
           fi
 
@@ -94,21 +106,31 @@ jobs:
           echo "npm_tag=$NPM_TAG" >> "$GITHUB_OUTPUT"
 
   # ────────────────────────────────────────────────────────────────
-  # Job 2 — Linux arm64: build the macOS guest runtime bundle
-  #         (vmlinuz + initrd + rootfs.img → fend-runtime-darwin-arm64-v$VER.tar.xz)
+  # Job 2 — build the guest runtime bundle of every target
+  #         (vmlinuz + initrd + rootfs.img → fend-runtime-$TARGET-v$VER.tar.xz)
+  #         on a runner with the architecture of the guest.
   #         The build jobs bake its SHA256 into the released binaries, so
   #         first-run verification needs no out-of-band trust.
   # ────────────────────────────────────────────────────────────────
-  build-runtime-darwin-arm64:
-    name: build-runtime-darwin-arm64
+  build-runtime:
+    name: build-runtime-${{ matrix.target }}
     needs: check-version
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: ubuntu-24.04-arm
+            fendd_target: aarch64-unknown-linux-musl
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            fendd_target: x86_64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      id-token: write       # for signing the provenance attestation
-      attestations: write   # for actions/attest-build-provenance
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      FENDD_TARGET: ${{ matrix.fendd_target }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -117,19 +139,19 @@ jobs:
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.fendd_target }}
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           workspaces: fendd -> target
 
-      - name: Build fendd (aarch64-musl)
+      - name: Build fendd (musl)
         run: |
           set -euo pipefail
           # cd so fendd/.cargo/config.toml (linker = rust-lld) is honoured.
-          (cd fendd && cargo build --release --locked --target aarch64-unknown-linux-musl --bin fendd)
-          file fendd/target/aarch64-unknown-linux-musl/release/fendd
+          (cd fendd && cargo build --release --locked --target "$FENDD_TARGET" --bin fendd)
+          file "fendd/target/$FENDD_TARGET/release/fendd"
 
       - name: Install host tools
         run: |
@@ -141,19 +163,15 @@ jobs:
       - name: Build runtime bundle
         run: |
           bash scripts/build-runtime-bundle.sh \
+            --target "$TARGET" \
             --version "$VERSION" \
-            --fendd-bin fendd/target/aarch64-unknown-linux-musl/release/fendd \
+            --fendd-bin "fendd/target/$FENDD_TARGET/release/fendd" \
             --output-dir out
-
-      - name: Attest runtime bundle provenance
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
-        with:
-          subject-path: out/fend-runtime-darwin-arm64-v${{ needs.check-version.outputs.version }}.tar.xz
 
       - name: Upload runtime artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: runtime-darwin-arm64
+          name: runtime-${{ matrix.target }}
           path: out/
           if-no-files-found: error
           retention-days: 7
@@ -164,7 +182,7 @@ jobs:
   # ────────────────────────────────────────────────────────────────
   build-linux-x64:
     name: build-linux-x64
-    needs: [check-version, build-runtime-darwin-arm64]
+    needs: [check-version, build-runtime]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
@@ -175,24 +193,23 @@ jobs:
       - name: Download runtime artifact (for SHA bake-in)
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: runtime-darwin-arm64
+          name: runtime-linux-x86_64
           path: runtime-out/
 
-      # The same manifest as in the macOS build: it is the only published
-      # bundle, and it marks these as release binaries.
-      - name: Generate runtime_manifest.rs with embedded SHA
+      - name: Embed the linux-x86_64 runtime manifest
         run: |
           set -euo pipefail
-          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
-          (cd runtime-out && sha256sum -c "${BUNDLE}.sha256")
+          NAME="fend-runtime-linux-x86_64-v${VERSION}"
+          (cd runtime-out && sha256sum -c "${NAME}.tar.xz.sha256")
 
           bash scripts/write-runtime-manifest.sh \
+            --target linux-x86_64 \
             --version "$VERSION" \
-            --bundle "$BUNDLE" \
-            --sha256 "$(awk '{print $1}' "runtime-out/${BUNDLE}.sha256")" \
-            --output crates/fend-core/src/runtime_manifest.rs
+            --bundle "${NAME}.tar.xz" \
+            --sha256 "$(awk '{print $1}' "runtime-out/${NAME}.tar.xz.sha256")" \
+            --manifest-sha256 "$(sha256sum "runtime-out/${NAME}.manifest.json" | awk '{print $1}')"
 
-          cat crates/fend-core/src/runtime_manifest.rs
+          cat crates/fend-core/src/runtime_bundle/linux_x86_64.rs
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -231,6 +248,13 @@ jobs:
             readelf -h "$PLATFORM_DIR/$binary" | grep -q 'Machine:.*X86-64'
           done
 
+          # It must only know the runtime for its own platform.
+          grep -aqF "fend-runtime-linux-x86_64-v$VERSION.tar.xz" "$PLATFORM_DIR/bin/fend"
+          if grep -aqF "fend-runtime-darwin" "$PLATFORM_DIR/bin/fend"; then
+            echo "fend contains the runtime manifest of darwin" >&2
+            exit 1
+          fi
+
       - name: Upload linux-x64 artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -241,16 +265,51 @@ jobs:
 
   # ────────────────────────────────────────────────────────────────
   # Job 3b — macOS arm64: build, Developer-ID-sign, notarize fend,
-  # fend-daemon and fend-vz-helper. Uses the Swift from the image's default
-  # Xcode, so the compiler always matches the SDK.
+  # fend-daemon and fend-vz-helper. Signs ad hoc without the secrets for that.
+  # Uses the Swift from the image's default Xcode, so the compiler always
+  # matches the SDK.
   # ────────────────────────────────────────────────────────────────
   build-darwin-arm64:
     name: build-darwin-arm64
-    needs: [check-version, build-runtime-darwin-arm64]
+    needs: [check-version, build-runtime]
     runs-on: macos-15
+    outputs:
+      # developer-id (and notarized), or ad-hoc
+      signing: ${{ steps.signing.outputs.mode }}
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
+      HELPER_DIR: macos/fend-vz-helper
+      BIN_DIR: packages/cli-darwin-arm64/bin
     steps:
+      # First, so that a release with a missing secret fails right away.
+      - name: Choose how to sign
+        id: signing
+        env:
+          CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          CERT_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -n "$CERT_P12_BASE64" ] || MISSING="$MISSING APPLE_DEVELOPER_ID_CERT_P12_BASE64"
+          [ -n "$CERT_P12_PASSWORD" ] || MISSING="$MISSING APPLE_DEVELOPER_ID_CERT_P12_PASSWORD"
+          [ -n "$APPLE_ID" ] || MISSING="$MISSING APPLE_ID"
+          [ -n "$APPLE_TEAM_ID" ] || MISSING="$MISSING APPLE_TEAM_ID"
+          [ -n "$APPLE_APP_PASSWORD" ] || MISSING="$MISSING APPLE_APP_SPECIFIC_PASSWORD"
+
+          if [ -z "$MISSING" ]; then
+            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REPOSITORY" = "Lisovate/fend" ]; then
+            echo "::error::A release needs these secrets:$MISSING" >&2
+            exit 1
+          fi
+          echo "::warning::Signing ad hoc, so nothing will be published. Missing secrets:$MISSING"
+          echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -268,29 +327,56 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
-      - name: Generate runtime_manifest.rs with embedded SHA
+      - name: Embed the darwin-arm64 runtime manifest
         run: |
           set -euo pipefail
-          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
-          (cd runtime-out && shasum -a 256 -c "${BUNDLE}.sha256")
+          NAME="fend-runtime-darwin-arm64-v${VERSION}"
+          (cd runtime-out && shasum -a 256 -c "${NAME}.tar.xz.sha256")
 
           bash scripts/write-runtime-manifest.sh \
+            --target darwin-arm64 \
             --version "$VERSION" \
-            --bundle "$BUNDLE" \
-            --sha256 "$(awk '{print $1}' "runtime-out/${BUNDLE}.sha256")" \
-            --output crates/fend-core/src/runtime_manifest.rs
+            --bundle "${NAME}.tar.xz" \
+            --sha256 "$(awk '{print $1}' "runtime-out/${NAME}.tar.xz.sha256")" \
+            --manifest-sha256 "$(shasum -a 256 "runtime-out/${NAME}.manifest.json" | awk '{print $1}')"
 
-          cat crates/fend-core/src/runtime_manifest.rs
+          cat crates/fend-core/src/runtime_bundle/darwin_arm64.rs
+
+      # Before the certificate is available, so that no build script can use it.
+      - name: Build the binaries
+        run: |
+          set -euo pipefail
+
+          cargo build --release --locked -p fend-cli -p fend-daemon
+          swift build -c release --package-path "$HELPER_DIR"
+
+          # fend starts the fend-daemon that sits next to it, and both look
+          # for fend-vz-helper there.
+          mkdir -p "$BIN_DIR"
+          cp target/release/fend "$BIN_DIR/fend"
+          cp target/release/fend-daemon "$BIN_DIR/fend-daemon"
+          cp "$HELPER_DIR/.build/release/fend-vz-helper" "$BIN_DIR/fend-vz-helper"
+          chmod +x "$BIN_DIR/fend" "$BIN_DIR/fend-daemon" "$BIN_DIR/fend-vz-helper"
+
+          # It must only know the runtime for its own platform.
+          grep -aqF "fend-runtime-darwin-arm64-v$VERSION.tar.xz" "$BIN_DIR/fend"
+          if grep -aqF "fend-runtime-linux" "$BIN_DIR/fend"; then
+            echo "fend contains the runtime manifest of linux" >&2
+            exit 1
+          fi
 
       - name: Import Developer ID certificate
+        if: steps.signing.outputs.mode == 'developer-id'
         env:
           CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
           CERT_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
           KEYCHAIN_PASSWORD=$(uuidgen)
           CERT_PATH="$RUNNER_TEMP/cert.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
 
           echo -n "$CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
 
@@ -312,65 +398,146 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" \
             $(security list-keychains -d user | sed -e 's/"//g')
 
-          rm -f "$CERT_PATH"
+      - name: Sign
+        env:
+          SIGNING: ${{ steps.signing.outputs.mode }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
 
-      - name: Build, sign, and notarize
+          if [ "$SIGNING" = "developer-id" ]; then
+            SIGN_IDENTITY=$(security find-identity -p codesigning -v \
+              | grep "Developer ID Application:" \
+              | grep "($APPLE_TEAM_ID)" \
+              | head -1 \
+              | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' || true)
+
+            if [ -z "$SIGN_IDENTITY" ]; then
+              echo "no Developer ID identity for team $APPLE_TEAM_ID in keychain" >&2
+              security find-identity -p codesigning -v >&2
+              exit 1
+            fi
+            SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
+          else
+            # Also with the hardened runtime, so that a dry run shows whether
+            # the binaries work with it.
+            SIGN_ARGS=(--force --sign - --options runtime)
+          fi
+
+          # Only fend-vz-helper uses Virtualization.framework, so only it gets
+          # the entitlement.
+          codesign "${SIGN_ARGS[@]}" "$BIN_DIR/fend"
+          codesign "${SIGN_ARGS[@]}" "$BIN_DIR/fend-daemon"
+          codesign "${SIGN_ARGS[@]}" --entitlements "$HELPER_DIR/entitlements.plist" \
+            "$BIN_DIR/fend-vz-helper"
+
+      - name: Verify the signatures
+        env:
+          SIGNING: ${{ steps.signing.outputs.mode }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          ENTITLEMENT="com.apple.security.virtualization"
+
+          fail() {
+            echo "::error::$1" >&2
+            exit 1
+          }
+
+          for name in fend fend-daemon fend-vz-helper; do
+            codesign --verify --deep --strict --verbose=2 "$BIN_DIR/$name"
+
+            details=$(codesign -dvv "$BIN_DIR/$name" 2>&1)
+            echo "$details"
+            grep -Eq '^CodeDirectory .*flags=[^ ]*runtime' <<< "$details" \
+              || fail "$name does not have the hardened runtime"
+            if [ "$SIGNING" = "developer-id" ]; then
+              grep -q '^Authority=Developer ID Application:' <<< "$details" \
+                || fail "$name is not signed with a Developer ID"
+              grep -qxF "TeamIdentifier=$APPLE_TEAM_ID" <<< "$details" \
+                || fail "$name is signed by another team"
+              grep -q '^Timestamp=' <<< "$details" \
+                || fail "$name has no secure timestamp"
+            fi
+
+            entitlements=$(codesign -d --entitlements - --xml "$BIN_DIR/$name" 2>/dev/null)
+            has_entitlement=false
+            if grep -qF "$ENTITLEMENT" <<< "$entitlements"; then
+              has_entitlement=true
+            fi
+            expected=false
+            if [ "$name" = "fend-vz-helper" ]; then
+              expected=true
+            fi
+            [ "$has_entitlement" = "$expected" ] \
+              || fail "$name: $ENTITLEMENT is $has_entitlement, expected $expected"
+          done
+
+          # They have to start with the hardened runtime, too.
+          "$BIN_DIR/fend" --version | grep -qxF "fend $VERSION"
+          "$BIN_DIR/fend-daemon" --version | grep -qxF "fend-daemon $VERSION"
+
+      # A ticket cannot be stapled to a bare executable. Apple publishes it for
+      # the hash of each signed binary, and Gatekeeper looks it up there. So it
+      # also applies to the same binaries in the npm package and the tarball.
+      - name: Notarize
+        if: steps.signing.outputs.mode == 'developer-id'
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           set -euo pipefail
+          ZIP_PATH="$RUNNER_TEMP/fend.zip"
+          RESULT="$RUNNER_TEMP/notarization.json"
+          CREDENTIALS=(
+            --apple-id "$APPLE_ID"
+            --team-id "$APPLE_TEAM_ID"
+            --password "$APPLE_APP_PASSWORD"
+          )
 
-          HELPER_DIR="macos/fend-vz-helper"
-          cargo build --release --locked -p fend-cli -p fend-daemon
-          swift build -c release --package-path "$HELPER_DIR"
+          ditto -c -k --keepParent "$BIN_DIR" "$ZIP_PATH"
 
-          # fend starts the fend-daemon that sits next to it, and both look
-          # for fend-vz-helper there.
-          BIN_DIR="packages/cli-darwin-arm64/bin"
-          mkdir -p "$BIN_DIR"
-          cp target/release/fend "$BIN_DIR/fend"
-          cp target/release/fend-daemon "$BIN_DIR/fend-daemon"
-          cp "$HELPER_DIR/.build/release/fend-vz-helper" "$BIN_DIR/fend-vz-helper"
-          chmod +x "$BIN_DIR/fend" "$BIN_DIR/fend-daemon" "$BIN_DIR/fend-vz-helper"
+          # What counts is the status: a rejected submission is not
+          # necessarily an error for notarytool.
+          xcrun notarytool submit "$ZIP_PATH" "${CREDENTIALS[@]}" \
+            --wait --timeout 1h --output-format json > "$RESULT" || true
+          rm -f "$ZIP_PATH"
+          cat "$RESULT"; echo
+          STATUS=$(jq -r '.status // empty' "$RESULT" || true)
+          SUBMISSION_ID=$(jq -r '.id // empty' "$RESULT" || true)
 
-          SIGN_IDENTITY=$(security find-identity -p codesigning -v \
-            | grep "Developer ID Application:" \
-            | grep "($APPLE_TEAM_ID)" \
-            | head -1 \
-            | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p')
-
-          if [ -z "$SIGN_IDENTITY" ]; then
-            echo "no Developer ID identity for team $APPLE_TEAM_ID in keychain" >&2
-            security find-identity -p codesigning -v >&2
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Notarization failed with status \"${STATUS:-unknown}\"" >&2
+            if [ -n "$SUBMISSION_ID" ]; then
+              xcrun notarytool log "$SUBMISSION_ID" "${CREDENTIALS[@]}" >&2 || true
+            fi
             exit 1
           fi
 
-          # Only fend-vz-helper uses Virtualization.framework, so only it gets
-          # the entitlement.
-          SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
-          codesign "${SIGN_ARGS[@]}" "$BIN_DIR/fend"
-          codesign "${SIGN_ARGS[@]}" "$BIN_DIR/fend-daemon"
-          codesign "${SIGN_ARGS[@]}" --entitlements "$HELPER_DIR/entitlements.plist" \
-            "$BIN_DIR/fend-vz-helper"
+          # What Gatekeeper sees. The ticket may take a moment to appear.
           for name in fend fend-daemon fend-vz-helper; do
-            codesign --verify --strict "$BIN_DIR/$name"
+            for attempt in 1 2 3 4 5 6; do
+              if codesign --verify --strict --verbose=2 -R="notarized" \
+                --check-notarization "$BIN_DIR/$name"; then
+                break
+              fi
+              if [ "$attempt" = 6 ]; then
+                echo "::error::Apple has no notarization ticket for $name" >&2
+                exit 1
+              fi
+              sleep 20
+            done
           done
 
-          ZIP_PATH="$RUNNER_TEMP/fend.zip"
-          ditto -c -k --keepParent "$BIN_DIR" "$ZIP_PATH"
-
-          xcrun notarytool submit "$ZIP_PATH" \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --wait
-
-          rm -f "$ZIP_PATH"
-          for name in fend fend-daemon fend-vz-helper; do
-            codesign -dv "$BIN_DIR/$name"
-          done
+      - name: Delete the keychain
+        if: always() && steps.signing.outputs.mode == 'developer-id'
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
+          if [ -e "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH"
+          fi
 
       - name: Upload darwin-arm64 artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -381,21 +548,27 @@ jobs:
           retention-days: 7
 
   # ────────────────────────────────────────────────────────────────
-  # Job 4 — create the GitHub release with the runtime bundle and binaries
+  # Job 4 — create the GitHub release with the runtime bundles and binaries
   # ────────────────────────────────────────────────────────────────
   github-release:
     name: github-release
-    needs: [check-version, build-runtime-darwin-arm64, build-darwin-arm64, build-linux-x64]
+    needs: [check-version, build-runtime, build-darwin-arm64, build-linux-x64]
+    # publish-npm needs this job, and is skipped along with it.
+    if: github.event_name == 'push' && needs.build-darwin-arm64.outputs.signing == 'developer-id'
     runs-on: ubuntu-latest
     permissions:
       contents: write       # for creating the GitHub release
+      id-token: write       # for signing the provenance attestations
+      attestations: write   # for actions/attest-build-provenance
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
     steps:
-      - name: Download runtime-darwin-arm64 artifact
+      # Their files have the target in their names.
+      - name: Download runtime artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: runtime-darwin-arm64
+          pattern: runtime-*
+          merge-multiple: true
           path: runtime-out/
 
       - name: Download darwin-arm64 artifact
@@ -413,22 +586,29 @@ jobs:
       - name: Package release assets
         run: |
           set -euo pipefail
-          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
-          test -f runtime-out/manifest.json
-          (cd runtime-out && sha256sum -c "${BUNDLE}.sha256")
-
           # upload-artifact does not preserve the executable bit.
           chmod +x \
             cli-darwin-arm64/bin/fend cli-darwin-arm64/bin/fend-daemon cli-darwin-arm64/bin/fend-vz-helper \
             cli-linux-x64/bin/fend cli-linux-x64/bin/fend-daemon cli-linux-x64/libexec/fendd
 
           mkdir assets
-          cp "runtime-out/${BUNDLE}" "runtime-out/${BUNDLE}.sha256" runtime-out/manifest.json assets/
+          for target in darwin-arm64 linux-x86_64; do
+            NAME="fend-runtime-${target}-v${VERSION}"
+            (cd runtime-out && sha256sum -c "${NAME}.tar.xz.sha256")
+            cp "runtime-out/${NAME}.tar.xz" "runtime-out/${NAME}.tar.xz.sha256" \
+              "runtime-out/${NAME}.manifest.json" assets/
+          done
           tar -czf "assets/fend-darwin-arm64-v${VERSION}.tar.gz" -C cli-darwin-arm64 \
             LICENSE bin/fend bin/fend-daemon bin/fend-vz-helper
           tar -czf "assets/fend-linux-x64-v${VERSION}.tar.gz" -C cli-linux-x64 \
             LICENSE bin/fend bin/fend-daemon libexec/fendd
           (cd assets && sha256sum fend-darwin-arm64-*.tar.gz fend-linux-x64-*.tar.gz > SHA256SUMS)
+
+      # Attestations are public and permanent, so only in the release job.
+      - name: Attest runtime bundle provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: assets/fend-runtime-*-v${{ needs.check-version.outputs.version }}.tar.xz
 
       # gh uploads the assets to a draft and publishes it once they are all up.
       - name: Create GitHub release
@@ -471,23 +651,27 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
-      - name: Download runtime-darwin-arm64 artifact
+      # Their files have the target in their names.
+      - name: Download runtime artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: runtime-darwin-arm64
+          pattern: runtime-*
+          merge-multiple: true
           path: runtime-out/
 
-      # Fetch the bundle the way an installed fend does, without credentials.
-      - name: Verify the published runtime bundle
+      # Fetch the bundles the way an installed fend does, without credentials.
+      - name: Verify the published runtime bundles
         run: |
           set -euo pipefail
-          BUNDLE="fend-runtime-darwin-arm64-v${VERSION}.tar.xz"
           mkdir published
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-            --retry 5 --retry-all-errors --retry-delay 5 \
-            --output "published/${BUNDLE}" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${BUNDLE}"
-          (cd published && sha256sum -c "../runtime-out/${BUNDLE}.sha256")
+          for target in darwin-arm64 linux-x86_64; do
+            BUNDLE="fend-runtime-${target}-v${VERSION}.tar.xz"
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+              --retry 5 --retry-all-errors --retry-delay 5 \
+              --output "published/${BUNDLE}" \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${BUNDLE}"
+            (cd published && sha256sum -c "../runtime-out/${BUNDLE}.sha256")
+          done
 
       - name: Download darwin-arm64 artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

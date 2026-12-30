@@ -15,23 +15,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fend_audit::{
     parse_install_intent, AuditEngine, AuditError, AuditReport, OsvTransport, Severity,
 };
-use fend_core::client::{ClientError, DaemonClient, VmSession};
+use fend_core::client::{ClientError, DaemonClient, PortForward, StagedChanges, VmSession};
 use fend_core::doctor::DoctorReport;
 use fend_core::ipc::{VmConfig, VmState, VmStats, VmStatus};
 use fend_core::policy::{
-    inspect_policy, load_policy, ApprovalStore, LayerKind, NetworkMode, PolicyLayer,
-    PolicyOverrides, PolicyPaths, PolicyReport, ProjectApproval, ProjectTrust, ResolvedPolicy,
-    BUILTIN_PRESETS,
+    inspect_policy, load_policy, ApprovalStore, CeilingSource, LayerKind, NetworkMode,
+    PolicyCeilings, PolicyLayer, PolicyOverrides, PolicyPaths, PolicyReport, ProjectApproval,
+    ProjectTrust, ResolvedPolicy, BUILTIN_PRESETS,
 };
 use fend_core::private_dir::ensure_private_dir;
 use fend_core::runtime::{prepare_guest_command, PreparedGuestCommand, RuntimePins};
 use fend_core::session::{run_attached, SessionConfig};
+use fend_core::storage::staged::ChangeKind;
+use fend_core::storage::{ExtraShare, StorageMode, DEFAULT_DISK_MIB};
+use serde::Serialize;
 use serde_json::json;
 
 use crate::audit_flow::{confine_npm, AuditedInstall, InstallHost};
 use crate::cli::{
     self, AuditMode, AuditOptions, Command, DaemonAction, ExecOptions, PolicyFlags, PolicyOptions,
-    SetupOptions, Target,
+    PortMapping, SetupOptions, StagedOptions, Target,
 };
 use crate::env_file;
 use crate::output::{bytes, duration, plural, print, print_json, printable, table, tell};
@@ -101,6 +104,8 @@ pub fn run(command: Command) -> Result<u8> {
         Command::Setup(options) => set_up(&options)?,
         Command::Doctor { json } => return doctor(json),
         Command::Status { json } => status(&DaemonClient::from_env(), json)?,
+        Command::Diff(options) => return staged(&DaemonClient::from_env(), &options, false),
+        Command::Apply(options) => return staged(&DaemonClient::from_env(), &options, true),
         Command::Stop(target) => {
             let stopped = stop(&DaemonClient::from_env(), &target)?;
             print(&format!("stopped {}\n", plural(stopped, "VM")))?;
@@ -147,6 +152,12 @@ fn execute(options: ExecOptions, command: Vec<String>, is_claude: bool) -> Resul
     paths.check_workspace(&workspace, &policy_paths.user)?;
     let policy = resolve_policy(&policy_paths, &options, &paths.approvals())?;
     let (cpus, memory_mib) = resources(&policy)?;
+    let (storage_mode, disk_mib) = storage(&options.policy, &policy);
+    ceilings(&policy_paths)?
+        .check_storage(storage_mode, disk_mib)
+        .map_err(|error| format!("{error}; choose one with --storage"))?;
+    let rootfs_path = options.rootfs.as_deref().map(rootfs_image).transpose()?;
+    let extra_shares = extra_shares(&options.ro_shares)?;
     let pins = project::load_runtime_pins(&workspace)?;
     let forward_ports = match options.forward_ports {
         Some(forward_ports) => forward_ports,
@@ -171,7 +182,7 @@ fn execute(options: ExecOptions, command: Vec<String>, is_claude: bool) -> Resul
     let install = match (&intent, options.audit) {
         (Some(intent), AuditMode::Enforce(threshold)) => {
             confine_npm(&mut env);
-            Some((AuditedInstall::new(intent)?, threshold))
+            Some((AuditedInstall::new(intent, storage_mode)?, threshold))
         }
         _ => None,
     };
@@ -218,9 +229,19 @@ fn execute(options: ExecOptions, command: Vec<String>, is_claude: bool) -> Resul
         egress_proxy_sock: egress_proxy_sock.clone(),
         ca_cert_path,
         extra_bridges: Vec::new(),
+        storage_mode,
+        disk_mib,
+        rootfs_path,
+        extra_shares,
         isolated: options.isolated,
         epoch: unix_time(),
     })?;
+    // The ports stay open until the command is done.
+    let _forwards = options
+        .port_mappings
+        .iter()
+        .map(|mapping| forward_port(&client, &vm.vm_id, *mapping))
+        .collect::<Result<Vec<_>>>()?;
     let mut sandbox = Sandbox {
         vm,
         workspace: &workspace,
@@ -230,10 +251,15 @@ fn execute(options: ExecOptions, command: Vec<String>, is_claude: bool) -> Resul
         start_timeout: options.start_timeout,
         forward_ports,
     };
-    let code = match &work {
-        Work::Command(command) => sandbox.attach(command)?,
-        Work::Install(install, threshold) => install.run(*threshold, &mut sandbox)?,
+    let result = match &work {
+        Work::Command(command) => sandbox.attach(command),
+        Work::Install(install, threshold) => install
+            .run(*threshold, &mut sandbox)
+            .map_err(|error| error.into()),
     };
+    // Also after a failure, as the command may have run until then.
+    tell_about_planted_files(&client, Some(&workspace));
+    let code = result?;
 
     if code != 0 && intent.is_some() && egress_proxy_sock.is_none() {
         hint_at_registry(&policy);
@@ -315,6 +341,39 @@ fn absolute(path: Option<&Path>) -> io::Result<Option<PathBuf>> {
     path.map(path::absolute).transpose()
 }
 
+fn rootfs_image(path: &Path) -> Result<PathBuf> {
+    let failed = |error: io::Error| format!("--rootfs {}: {error}", path.display());
+    let real = path.canonicalize().map_err(failed)?;
+    if !real.is_file() {
+        return Err(format!("--rootfs {} is not a file", path.display()).into());
+    }
+    Ok(real)
+}
+
+/// Shares with real paths, sorted by their tags.
+fn extra_shares(shares: &[ExtraShare]) -> Result<Vec<ExtraShare>> {
+    let shares = shares.iter().map(|share| {
+        Ok(ExtraShare {
+            tag: share.tag.clone(),
+            host_path: path::absolute(&share.host_path)?,
+        })
+    });
+    let shares = shares.collect::<io::Result<Vec<_>>>()?;
+    Ok(ExtraShare::normalize(&shares).map_err(|error| format!("--ro-share: {error}"))?)
+}
+
+fn forward_port(client: &DaemonClient, vm_id: &str, mapping: PortMapping) -> Result<PortForward> {
+    let PortMapping { guest, host } = mapping;
+    let forward = client
+        .forward_port(vm_id, guest, host)
+        .map_err(|error| format!("cannot forward port {guest} of the VM: {error}"))?;
+    tell(&format!(
+        "port {guest} of the VM is available on 127.0.0.1:{}",
+        forward.host_port
+    ));
+    Ok(forward)
+}
+
 fn parse_flag(name: &str, value: Option<&OsStr>) -> Result<bool> {
     match value.unwrap_or_default().to_str() {
         Some("" | "0" | "false") => Ok(false),
@@ -389,6 +448,7 @@ fn overrides(flags: &PolicyFlags) -> PolicyOverrides {
     PolicyOverrides {
         cpus: flags.cpus.map(u32::from),
         memory_mib: flags.memory_mib.map(u64::from),
+        disk_mib: flags.disk_mib,
         network: flags.network,
         presets: flags.presets.clone(),
         allow_hosts: flags.allow_hosts.clone(),
@@ -459,6 +519,78 @@ fn resources(policy: &ResolvedPolicy) -> Result<(u16, u32)> {
     ))
 }
 
+/// The storage mode, and the size of the disk in MiB, which is 0 without one.
+fn storage(flags: &PolicyFlags, policy: &ResolvedPolicy) -> (StorageMode, u64) {
+    let mode = flags.storage.unwrap_or_default();
+    let disk_mib = mode.effective_disk_mib(policy.disk_mib_or(DEFAULT_DISK_MIB));
+    (mode, disk_mib)
+}
+
+fn describe_storage(mode: StorageMode, disk_mib: u64) -> String {
+    let name = mode.as_str();
+    if mode.uses_disk() {
+        format!("{name} ({disk_mib} MiB)")
+    } else {
+        name.to_string()
+    }
+}
+
+fn ceilings(paths: &PolicyPaths) -> Result<PolicyCeilings> {
+    let source = CeilingSource::Files {
+        org: paths.org.clone(),
+        user: paths.user.clone(),
+    };
+    Ok(source.load()?)
+}
+
+/// What no VM can exceed, whatever is requested.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Limits {
+    max_cpus: Option<u32>,
+    max_memory_mib: Option<u64>,
+    max_disk_mib: Option<u64>,
+    max_vms: Option<usize>,
+    allowed_storage_modes: Vec<StorageMode>,
+}
+
+impl Limits {
+    fn new(ceilings: &PolicyCeilings) -> Self {
+        fn lowest<T: Ord>(limits: [Option<T>; 2]) -> Option<T> {
+            limits.into_iter().flatten().min()
+        }
+        let (org, user) = (&ceilings.org, &ceilings.user);
+        Self {
+            max_cpus: lowest([org.max_cpus, user.max_cpus]),
+            max_memory_mib: lowest([org.max_memory_mib, user.max_memory_mib]),
+            max_disk_mib: lowest([org.max_disk_mib, user.max_disk_mib]),
+            max_vms: ceilings.max_vms(),
+            allowed_storage_modes: ceilings.allowed_storage_modes(),
+        }
+    }
+
+    /// Only the limits that exist.
+    fn rows(&self) -> Vec<[String; 2]> {
+        let mut limits = Vec::new();
+        limits.extend(self.max_cpus.map(|max| format!("{max} CPUs per VM")));
+        let memory = self.max_memory_mib;
+        limits.extend(memory.map(|max| format!("{max} MiB of memory per VM")));
+        let disk = self.max_disk_mib;
+        limits.extend(disk.map(|max| format!("{max} MiB of disk per VM")));
+        limits.extend(self.max_vms.map(|max| format!("{max} VMs at a time")));
+        let mut limits: Vec<_> = limits.iter().map(|l| format!("at most {l}")).collect();
+
+        let modes = &self.allowed_storage_modes;
+        if modes.is_empty() {
+            limits.push("no storage mode is allowed".to_string());
+        } else if modes.len() < StorageMode::ALL.len() {
+            let names: Vec<_> = modes.iter().map(|mode| mode.as_str()).collect();
+            limits.push(format!("only storage mode {}", names.join(" or ")));
+        }
+        let rows = limits.into_iter();
+        rows.map(|limit| ["limit".to_string(), limit]).collect()
+    }
+}
+
 fn show_policy(options: &PolicyOptions) -> Result<()> {
     if options.list_presets {
         return list_presets(options.json);
@@ -470,6 +602,9 @@ fn show_policy(options: &PolicyOptions) -> Result<()> {
     let report = inspect_policy(&paths, &overrides(&options.policy), trust)?;
     let policy = &report.policy;
     let (cpus, memory_mib) = resources(policy)?;
+    let (storage_mode, disk_mib) = storage(&options.policy, policy);
+    let limits = Limits::new(&ceilings(&paths)?);
+    let is_storage_allowed = limits.allowed_storage_modes.contains(&storage_mode);
     if options.json {
         return Ok(print_json(&json!({
             "workspace": workspace.to_string_lossy(),
@@ -477,6 +612,10 @@ fn show_policy(options: &PolicyOptions) -> Result<()> {
             "egress": policy.egress,
             "cpus": cpus,
             "memory_mib": memory_mib,
+            "storage_mode": storage_mode,
+            "storage_allowed": is_storage_allowed,
+            "disk_mib": disk_mib,
+            "limits": limits,
             "project": {
                 "approval": report.approval.as_str(),
                 "presets": report.grants.presets,
@@ -486,12 +625,18 @@ fn show_policy(options: &PolicyOptions) -> Result<()> {
             "notes": policy.notes,
         }))?);
     }
+    let mut storage = describe_storage(storage_mode, disk_mib);
+    if !is_storage_allowed {
+        storage.push_str(", NOT ALLOWED, so commands will fail; choose another with --storage");
+    }
     let mut rows = vec![
         ["workspace".to_string(), workspace.display().to_string()],
         ["network".to_string(), describe_network(policy.network)],
         ["cpus".to_string(), cpus.to_string()],
         ["memory".to_string(), format!("{memory_mib} MiB")],
+        ["storage".to_string(), storage],
     ];
+    rows.extend(limits.rows());
     rows.extend(approval_rows(&report));
     if policy.network == NetworkMode::Proxy {
         rows.extend(egress_rows(policy));
@@ -707,7 +852,21 @@ fn status(client: &DaemonClient, as_json: bool) -> Result<()> {
     if as_json {
         return Ok(print_json(&vms)?);
     }
-    Ok(print(&render_status(&vms))?)
+    let mut text = render_status(&vms);
+    // The VMs are worth knowing even if a policy cannot be read.
+    match CeilingSource::System.load() {
+        Ok(ceilings) => text.push_str(&render_limits(&Limits::new(&ceilings))),
+        Err(error) => tell(&error.to_string()),
+    }
+    Ok(print(&text)?)
+}
+
+fn render_limits(limits: &Limits) -> String {
+    let rows: Vec<Vec<String>> = limits.rows().into_iter().map(Vec::from).collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!("\n{}", table(&rows))
 }
 
 fn render_status(vms: &[VmStatus]) -> String {
@@ -715,7 +874,7 @@ fn render_status(vms: &[VmStatus]) -> String {
         return "no VMs are running\n".to_string();
     }
     let header = [
-        "VM", "STATE", "NETWORK", "CPUS", "MEMORY", "UPTIME", "IN USE", "PROJECT",
+        "VM", "STATE", "NETWORK", "CPUS", "MEMORY", "STORAGE", "UPTIME", "IN USE", "PROJECT",
     ];
     let mut rows = vec![header.map(str::to_string).to_vec()];
     for vm in vms {
@@ -735,6 +894,7 @@ fn render_status(vms: &[VmStatus]) -> String {
             vm.network.as_str().to_string(),
             vm.cpus.to_string(),
             format!("{} MiB", vm.memory_mib),
+            describe_storage(vm.storage_mode, vm.disk_mib),
             duration(vm.uptime_secs),
             usage,
             format!("{}{isolated}", vm.project.display()),
@@ -743,16 +903,108 @@ fn render_status(vms: &[VmStatus]) -> String {
     table(&rows)
 }
 
+/// Show the staged changes of a project's VM, or apply them. Returns the exit code.
+fn staged(client: &DaemonClient, options: &StagedOptions, apply: bool) -> Result<u8> {
+    let project = project_path(options.workspace.as_deref())?;
+    let vm_id = options.vm_id.as_deref();
+    let result = if apply {
+        client.staged_apply(vm_id, Some(&project))
+    } else {
+        client.staged_diff(vm_id, Some(&project))
+    };
+    let staged = match result {
+        Err(ClientError::NotRunning(_)) => {
+            return Err("no VMs are running, so there are no staged changes".into());
+        }
+        result => result?,
+    };
+    if options.json {
+        print_json(&json!({
+            "vm_id": staged.vm_id,
+            "project": staged.project.to_string_lossy(),
+            "changes": staged.changes,
+        }))?;
+    } else {
+        print(&render_staged(&staged, apply))?;
+    }
+    Ok(if apply && count_blocked(&staged) > 0 {
+        EXIT_FINDINGS
+    } else {
+        0
+    })
+}
+
+fn count_blocked(staged: &StagedChanges) -> usize {
+    let kinds = staged.changes.iter().map(|change| change.kind);
+    kinds.filter(|kind| *kind == ChangeKind::Blocked).count()
+}
+
+fn render_staged(staged: &StagedChanges, applied: bool) -> String {
+    let project = printable(&staged.project.display().to_string());
+    if staged.changes.is_empty() {
+        return format!("{} has no staged changes for {project}\n", staged.vm_id);
+    }
+    let changes = staged.changes.iter();
+    let rows: Vec<_> = changes
+        .map(|change| {
+            vec![
+                change.kind.as_str().to_string(),
+                change.path.clone(),
+                change.detail.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    let blocked = count_blocked(staged);
+    let possible = staged.changes.len() - blocked;
+    let mut text = format!("{}\n", table(&rows));
+    text.push_str(&match (possible, applied) {
+        (0, _) => format!("nothing can be applied to {project}\n"),
+        (_, true) => format!("applied {} to {project}\n", plural(possible, "change")),
+        (_, false) => format!(
+            "{} for {project}, which `fend apply` makes there\n",
+            plural(possible, "change")
+        ),
+    });
+    if blocked > 0 {
+        text.push_str(&format!("blocked {}\n", plural(blocked, "change")));
+    }
+    text
+}
+
+/// Sandboxes with direct access can create files in a project that act on this
+/// host. Have the daemon move them away, and say what it found. `None` stands for
+/// all projects.
+fn tell_about_planted_files(client: &DaemonClient, project: Option<&Path>) {
+    for warning in planted_files(client, project) {
+        tell(&warning);
+    }
+}
+
+fn planted_files(client: &DaemonClient, project: Option<&Path>) -> Vec<String> {
+    match client.check_workspace(project) {
+        Ok(warnings) => warnings,
+        Err(ClientError::NotRunning(_)) => Vec::new(),
+        // Must neither go unnoticed nor hide how the command ended.
+        Err(error) => vec![format!(
+            "cannot check whether the sandbox created a .git or .fend.toml in the project: {error}"
+        )],
+    }
+}
+
 fn stop(client: &DaemonClient, target: &Target) -> Result<usize> {
     let project = target_project(target)?;
-    if_running(client.stop(None, project.as_deref()))
+    let stopped = client.stop(None, project.as_deref());
+    tell_about_planted_files(client, project.as_deref());
+    if_running(stopped)
 }
 
 /// Returns how many VMs were stopped and how many caches were removed.
 fn destroy(client: &DaemonClient, paths: &HostPaths, target: &Target) -> Result<(usize, usize)> {
     let project = target_project(target)?;
     // Also makes sure that no other VM uses the caches of those that are up.
-    let stopped = if_running(client.destroy(None, project.as_deref(), true))?;
+    let stopped = client.destroy(None, project.as_deref(), true);
+    tell_about_planted_files(client, project.as_deref());
+    let stopped = if_running(stopped)?;
     // The daemon knows nothing about caches of VMs that are gone.
     let caches = match &project {
         Some(project) => vec![paths.project_cache(project)],
@@ -893,14 +1145,21 @@ fn daemon(client: &DaemonClient, action: DaemonAction) -> Result<()> {
             client.ensure_running()?;
             format!("fend-daemon is running on {socket}")
         }
-        DaemonAction::Stop => match client.shutdown() {
-            Err(ClientError::NotRunning(_)) => "fend-daemon is not running".to_string(),
-            result => {
-                result?;
-                wait_for_removal(client.socket_path(), DAEMON_STOP_TIMEOUT)?;
-                "fend-daemon has stopped".to_string()
+        DaemonAction::Stop => {
+            // First the VMs, as the daemon forgets its warnings when it stops. If
+            // this fails, shutting down stops them.
+            if client.stop(None, None).is_ok() {
+                tell_about_planted_files(client, None);
             }
-        },
+            match client.shutdown() {
+                Err(ClientError::NotRunning(_)) => "fend-daemon is not running".to_string(),
+                result => {
+                    result?;
+                    wait_for_removal(client.socket_path(), DAEMON_STOP_TIMEOUT)?;
+                    "fend-daemon has stopped".to_string()
+                }
+            }
+        }
         DaemonAction::Status => match client.status() {
             Err(ClientError::NotRunning(_)) => "fend-daemon is not running".to_string(),
             vms => {
@@ -930,7 +1189,10 @@ mod tests {
     use super::*;
     use crate::test_support::{osv_engine, TempDir, LOCKFILE};
     use fend_core::egress::{AuditDecision, EgressAuditEvent, EgressStats};
+    use fend_core::ipc::{self, Request, Response};
+    use fend_core::storage::staged::StagedChange;
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
 
     fn strings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         let pairs = pairs.iter();
@@ -1174,6 +1436,177 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
+    /// Answers one request after the other, each on a connection of its own.
+    /// Returns the requests once there were as many as `answers`.
+    fn fake_daemon(
+        dir: &TempDir,
+        answers: Vec<Response>,
+    ) -> (DaemonClient, thread::JoinHandle<Vec<Request>>) {
+        let client = no_daemon(dir);
+        let listener = UnixListener::bind(client.socket_path()).unwrap();
+        let daemon = thread::spawn(move || {
+            let answers = answers.into_iter();
+            let requests = answers.map(|answer| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = ipc::read_message(&mut stream).unwrap();
+                ipc::write_message(&mut stream, &answer).unwrap();
+                request
+            });
+            requests.collect()
+        });
+        (client, daemon)
+    }
+
+    fn change(kind: ChangeKind, path: &str, detail: Option<&str>) -> StagedChange {
+        StagedChange {
+            path: path.to_string(),
+            kind,
+            detail: detail.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_blocked_changes_make_apply_fail() {
+        let dir = TempDir::new();
+        dir.write("project/x", "");
+        let project = dir.path().join("project");
+        let answer = |changes: &[StagedChange]| Response::StagedChanges {
+            vm_id: "vm-1".to_string(),
+            project: project.clone(),
+            changes: changes.to_vec(),
+            more: false,
+        };
+        let fine = [change(ChangeKind::Added, "a", None)];
+        let blocked = [
+            fine[0].clone(),
+            change(ChangeKind::Blocked, ".git", Some("no")),
+        ];
+        let refusal = Response::Error {
+            message: "several VMs have staged changes".to_string(),
+        };
+        let answers = vec![
+            answer(&fine),
+            answer(&blocked),
+            answer(&fine),
+            answer(&blocked),
+            refusal,
+        ];
+        let (client, daemon) = fake_daemon(&dir, answers);
+        let mut options = StagedOptions {
+            workspace: Some(project.clone()),
+            ..StagedOptions::default()
+        };
+        assert_eq!(staged(&client, &options, false).unwrap(), 0);
+        assert_eq!(staged(&client, &options, false).unwrap(), 0);
+        assert_eq!(staged(&client, &options, true).unwrap(), 0);
+        options.json = true;
+        options.vm_id = Some("vm-1".to_string());
+        assert_eq!(staged(&client, &options, true).unwrap(), EXIT_FINDINGS);
+        let error = staged(&client, &options, true).unwrap_err().to_string();
+        assert!(error.contains("several VMs"), "{error}");
+
+        let requests = daemon.join().unwrap();
+        let version = ipc::PROTOCOL_VERSION;
+        assert_eq!(
+            requests[0],
+            Request::StagedDiff {
+                version,
+                vm_id: None,
+                project: Some(project.clone()),
+            }
+        );
+        assert_eq!(
+            requests[3],
+            Request::StagedApply {
+                version,
+                vm_id: Some("vm-1".to_string()),
+                project: Some(project),
+            }
+        );
+    }
+
+    #[test]
+    fn staged_changes_need_a_daemon() {
+        let client = no_daemon(&TempDir::new());
+        for apply in [false, true] {
+            let result = staged(&client, &StagedOptions::default(), apply);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no staged changes"), "{error}");
+        }
+    }
+
+    #[test]
+    fn staged_changes_are_listed_without_control_sequences() {
+        let mut staged = StagedChanges {
+            vm_id: "vm-1".to_string(),
+            project: "/p".into(),
+            changes: vec![
+                change(ChangeKind::Added, "src/a\u{1b}[2J", None),
+                change(ChangeKind::Symlink, "link", Some("-> a")),
+                change(ChangeKind::Blocked, ".git", Some("never")),
+            ],
+        };
+        let list = "added    src/a\\u{1b}[2J\nsymlink  link            -> a\n\
+                    blocked  .git            never\n\n";
+        assert_eq!(
+            render_staged(&staged, false),
+            format!("{list}2 changes for /p, which `fend apply` makes there\nblocked 1 change\n")
+        );
+        assert_eq!(
+            render_staged(&staged, true),
+            format!("{list}applied 2 changes to /p\nblocked 1 change\n")
+        );
+        staged.changes.drain(..2);
+        for applied in [false, true] {
+            let text = render_staged(&staged, applied);
+            assert!(text.contains("\nnothing can be applied to /p\nblocked 1"));
+        }
+        staged.changes.clear();
+        assert_eq!(
+            render_staged(&staged, false),
+            "vm-1 has no staged changes for /p\n"
+        );
+    }
+
+    #[test]
+    fn stopping_vms_asks_for_planted_files() {
+        let dir = TempDir::new();
+        dir.write("project/x", "");
+        let project = dir.path().join("project");
+        let checked = |warnings: &[&str]| Response::WorkspaceChecked {
+            warnings: warnings.iter().map(ToString::to_string).collect(),
+        };
+        let answers = vec![
+            Response::Stopped { count: 1 },
+            checked(&["planted"]),
+            Response::Destroyed { count: 1 },
+            checked(&[]),
+            checked(&["planted"]),
+            Response::Error {
+                message: "unknown variant".to_string(),
+            },
+        ];
+        let (client, daemon) = fake_daemon(&dir, answers);
+        let target = Target::Workspace(project.clone());
+        assert_eq!(stop(&client, &target).unwrap(), 1);
+        assert_eq!(destroy(&client, &host_paths(&dir), &target).unwrap().0, 1);
+        assert_eq!(planted_files(&client, None), ["planted"]);
+        // An older daemon does not know how to check.
+        let warnings = planted_files(&client, None);
+        assert!(warnings[0].contains("cannot check"), "{warnings:?}");
+
+        let requests = daemon.join().unwrap();
+        let expected = |project| Request::CheckWorkspace {
+            version: ipc::PROTOCOL_VERSION,
+            project,
+        };
+        assert_eq!(requests[1], expected(Some(project.clone())));
+        assert_eq!(requests[3], expected(Some(project)));
+        assert_eq!(requests[4], expected(None));
+        let nobody = no_daemon(&TempDir::new());
+        assert_eq!(planted_files(&nobody, None), Vec::<String>::new());
+    }
+
     #[test]
     fn destroy_removes_caches_of_stopped_vms() {
         let dir = TempDir::new();
@@ -1236,9 +1669,13 @@ mod tests {
             idle_secs: 0,
             cpus: 2,
             memory_mib: 2048,
+            disk_mib: 1024,
+            storage_mode: StorageMode::Staged,
             run_dir: "/r".into(),
         };
         let idle = VmStatus {
+            disk_mib: 0,
+            storage_mode: StorageMode::DirectRw,
             active_sessions: 0,
             idle_secs: 5,
             isolated: false,
@@ -1248,6 +1685,115 @@ mod tests {
         assert!(text.contains("1 session  /p\\u{1b} (isolated)\n"), "{text}");
         assert!(text.contains("idle 5s    /p\\u{1b}\n"), "{text}");
         assert!(text.contains("1m05s"), "{text}");
+        assert!(text.contains("2048 MiB  staged (1024 MiB)  "), "{text}");
+        assert!(text.contains("2048 MiB  direct-rw          "), "{text}");
+    }
+
+    #[test]
+    fn limits_are_the_lowest_of_both_policies() {
+        let dir = TempDir::new();
+        let limits = || Limits::new(&ceilings(&policy_paths(&dir)).unwrap());
+        assert_eq!(limits().rows(), Vec::<[String; 2]>::new());
+        assert_eq!(render_limits(&limits()), "");
+        assert_eq!(limits().allowed_storage_modes, StorageMode::ALL);
+
+        dir.write(
+            "org.toml",
+            "[resources]\nmax_cpus = 4\nmax_disk_mib = 100\nmax_vms = 3\n",
+        );
+        dir.write(
+            "user.toml",
+            "[resources]\nmax_cpus = 8\nmax_memory_mib = 512\nmax_vms = 2\n\
+             allowed_storage_modes = [\"staged\", \"persistent-disk\"]\n",
+        );
+        assert_eq!(
+            render_limits(&limits()),
+            "\nlimit  at most 4 CPUs per VM\n\
+             limit  at most 512 MiB of memory per VM\n\
+             limit  at most 100 MiB of disk per VM\n\
+             limit  at most 2 VMs at a time\n\
+             limit  only storage mode persistent-disk or staged\n"
+        );
+        assert_eq!(
+            serde_json::to_value(limits()).unwrap(),
+            json!({
+                "max_cpus": 4,
+                "max_memory_mib": 512,
+                "max_disk_mib": 100,
+                "max_vms": 2,
+                "allowed_storage_modes": ["persistent-disk", "staged"],
+            })
+        );
+        dir.write("org.toml", "[resources]\nallowed_storage_modes = []\n");
+        assert!(render_limits(&limits()).contains("no storage mode is allowed"));
+    }
+
+    #[test]
+    fn disks_are_limited_and_only_exist_in_modes_that_use_them() {
+        let dir = TempDir::new();
+        let paths = policy_paths(&dir);
+        let storage_of = |storage_mode, disk_mib| {
+            let flags = PolicyFlags {
+                storage: storage_mode,
+                disk_mib,
+                ..PolicyFlags::default()
+            };
+            let policy = load_policy(&paths, &overrides(&flags), ProjectTrust::Always).unwrap();
+            (storage(&flags, &policy), policy.notes.len())
+        };
+        let staged = StorageMode::Staged;
+        assert_eq!(storage_of(None, None), ((StorageMode::DirectRw, 0), 0));
+        assert_eq!(
+            storage_of(Some(staged), None),
+            ((staged, DEFAULT_DISK_MIB), 0)
+        );
+        assert_eq!(storage_of(Some(staged), Some(9000)), ((staged, 9000), 0));
+
+        dir.write("org.toml", "[resources]\nmax_disk_mib = 100\n");
+        // The maximum also applies to the default. Only a reduced request is noted.
+        assert_eq!(storage_of(Some(staged), None), ((staged, 100), 0));
+        assert_eq!(storage_of(Some(staged), Some(9000)), ((staged, 100), 1));
+    }
+
+    #[test]
+    fn root_filesystems_and_shares_have_real_paths() {
+        let dir = TempDir::new();
+        dir.write("images/root.img", "");
+        symlink("images", dir.path().join("link")).unwrap();
+        let image = rootfs_image(&dir.path().join("link/root.img")).unwrap();
+        assert_eq!(image, dir.path().join("images/root.img"));
+        for (path, expected) in [("images", "is not a file"), ("missing", "--rootfs")] {
+            let error = rootfs_image(&dir.path().join(path)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        let share = |tag: &str, host_path: PathBuf| ExtraShare {
+            tag: tag.to_string(),
+            host_path,
+        };
+        let given = [
+            share("b", dir.path().join("link")),
+            share("a", PathBuf::from(".")),
+        ];
+        let expected = [
+            share("a", PathBuf::from(".").canonicalize().unwrap()),
+            share("b", dir.path().join("images")),
+        ];
+        assert_eq!(extra_shares(&given).unwrap(), expected);
+        for path in ["images/root.img", "missing"] {
+            let error = extra_shares(&[share("a", dir.path().join(path))]).unwrap_err();
+            assert!(error.to_string().contains("--ro-share"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ports_cannot_be_forwarded_without_a_daemon() {
+        let mapping = PortMapping {
+            guest: 80,
+            host: None,
+        };
+        let error = forward_port(&no_daemon(&TempDir::new()), "vm-1", mapping).unwrap_err();
+        assert!(error.to_string().contains("port 80"), "{error}");
     }
 
     #[test]
@@ -1263,6 +1809,8 @@ mod tests {
             idle_secs: 1,
             cpus: 2,
             memory_mib: 2048,
+            disk_mib: 0,
+            storage_mode: StorageMode::DirectRw,
             egress_stats: Some(EgressStats {
                 total_connections: 1,
                 denied: 1,

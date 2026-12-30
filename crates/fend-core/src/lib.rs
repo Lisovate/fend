@@ -9,6 +9,7 @@
 //!
 //! Running VMs:
 //! - [`backend`]: starting and stopping a VM on Linux and macOS.
+//! - [`storage`]: where a VM's changes go, and extra read-only directories.
 //! - [`transport`]: connections to a running guest.
 //! - [`wire`]: the protocol spoken by the guest agent.
 //! - [`session`]: running a command on the user's own terminal.
@@ -21,9 +22,8 @@
 //!
 //! Setting up:
 //! - [`doctor`]: what is missing on this host.
-//! - [`bootstrap`]: building the guest's kernel and root filesystem.
-//! - [`macos_bootstrap`]: installing the prebuilt guest runtime on macOS.
-//! - [`runtime_manifest`]: which prebuilt runtime belongs to this binary.
+//! - [`runtime_bundle`]: installing the prebuilt kernel, initrd and root filesystem.
+//! - [`bootstrap`]: Claude Code for the guest.
 //! - [`runtime`]: Node.js and Bun for the guest.
 //! - [`tools`]: locating host programs.
 //! - [`download`]: checksum-verified downloads.
@@ -38,16 +38,16 @@ pub mod download;
 pub mod egress;
 mod host_bridge;
 pub mod ipc;
-pub mod macos_bootstrap;
 pub mod policy;
 pub mod pool;
 mod port_forward;
 pub mod private_dir;
 pub mod runtime;
-pub mod runtime_manifest;
+pub mod runtime_bundle;
 pub mod session;
 pub mod sha256;
 mod signals;
+pub mod storage;
 mod toml;
 pub mod tools;
 pub mod transport;

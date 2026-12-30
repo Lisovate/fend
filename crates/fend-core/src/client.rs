@@ -26,6 +26,8 @@ use crate::ipc::{
 };
 use crate::policy::EgressPolicy;
 use crate::private_dir::ensure_private_dir;
+use crate::storage::staged::StagedChange;
+use crate::storage::StorageMode;
 use crate::transport::GuestAccess;
 use crate::wire::{self, CommandEvent};
 
@@ -49,6 +51,10 @@ pub enum ClientError {
     /// The daemon could not do what it was asked to.
     Daemon(String),
     UnexpectedResponse,
+    /// The daemon runs an older version that ignored a part of the request.
+    OutdatedDaemon {
+        missing: &'static str,
+    },
     /// The daemon hung up without an answer.
     Disconnected,
     DaemonBinaryMissing(PathBuf),
@@ -68,6 +74,11 @@ impl fmt::Display for ClientError {
             Self::UnexpectedResponse => {
                 write!(f, "fend-daemon sent an unexpected kind of response")
             }
+            Self::OutdatedDaemon { missing } => write!(
+                f,
+                "the running fend-daemon is too old for {missing}; stop it, so that the \
+                 installed version is started"
+            ),
             Self::Disconnected => write!(f, "fend-daemon closed the connection"),
             Self::DaemonBinaryMissing(path) => {
                 write!(f, "fend-daemon binary not found at {}", path.display())
@@ -241,6 +252,8 @@ impl DaemonClient {
     /// Get the project's VM, booting it if necessary. It counts as used while
     /// the returned session exists.
     pub fn ensure_vm(&self, config: VmConfig) -> Result<VmSession, ClientError> {
+        let wanted_mode = config.storage_mode;
+        let wants_files = config.rootfs_path.is_some() || !config.extra_shares.is_empty();
         let request = Request::EnsureVm {
             version: PROTOCOL_VERSION,
             config,
@@ -255,20 +268,40 @@ impl DaemonClient {
                     auth_token,
                     egress_active,
                     egress_port,
+                    cpus,
+                    memory_mib,
+                    disk_mib,
+                    storage_mode,
                 },
                 connection,
-            ) => Ok(VmSession {
-                vm_id,
-                guest: GuestAccess {
-                    transport,
-                    auth_token,
-                },
-                run_dir,
-                booted,
-                egress_active,
-                egress_port,
-                _connection: connection,
-            }),
+            ) => {
+                // Must not go unnoticed: the VM can write to the project then.
+                if storage_mode != wanted_mode {
+                    let missing = "this storage mode";
+                    return Err(ClientError::OutdatedDaemon { missing });
+                }
+                // Daemons that know of these also report the CPUs.
+                if wants_files && cpus == 0 {
+                    let missing = "extra shares and root filesystems";
+                    return Err(ClientError::OutdatedDaemon { missing });
+                }
+                Ok(VmSession {
+                    vm_id,
+                    guest: GuestAccess {
+                        transport,
+                        auth_token,
+                    },
+                    run_dir,
+                    booted,
+                    egress_active,
+                    egress_port,
+                    cpus,
+                    memory_mib,
+                    disk_mib,
+                    storage_mode,
+                    _connection: connection,
+                })
+            }
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -280,6 +313,27 @@ impl DaemonClient {
         vm_id: &str,
         command: RemoteCommand,
         timeout_secs: Option<u64>,
+    ) -> Result<RunningCommand, ClientError> {
+        self.start_exec(vm_id, command, timeout_secs, false)
+    }
+
+    /// Like [`exec`](Self::exec), but the command reads what is sent with
+    /// [`CommandControl::stdin`] until [`CommandControl::close_stdin`].
+    pub fn exec_with_stdin(
+        &self,
+        vm_id: &str,
+        command: RemoteCommand,
+        timeout_secs: Option<u64>,
+    ) -> Result<RunningCommand, ClientError> {
+        self.start_exec(vm_id, command, timeout_secs, true)
+    }
+
+    fn start_exec(
+        &self,
+        vm_id: &str,
+        command: RemoteCommand,
+        timeout_secs: Option<u64>,
+        stdin: bool,
     ) -> Result<RunningCommand, ClientError> {
         let RemoteCommand {
             cmd,
@@ -295,6 +349,7 @@ impl DaemonClient {
             env,
             cwd,
             timeout_secs,
+            stdin,
         })?;
         RunningCommand::new(stream)
     }
@@ -415,6 +470,81 @@ impl DaemonClient {
         }
     }
 
+    /// What [`staged_apply`](Self::staged_apply) would do.
+    pub fn staged_diff(
+        &self,
+        vm_id: Option<&str>,
+        project: Option<&Path>,
+    ) -> Result<StagedChanges, ClientError> {
+        self.staged_changes(&Request::StagedDiff {
+            version: PROTOCOL_VERSION,
+            vm_id: vm_id.map(str::to_string),
+            project: project.map(Path::to_path_buf),
+        })
+    }
+
+    /// Make the changes in the project that its VM with [`StorageMode::Staged`] has
+    /// kept to itself, except for those that are
+    /// [blocked](crate::storage::staged::ChangeKind::Blocked). Exactly one running
+    /// VM with that mode must match every given argument.
+    pub fn staged_apply(
+        &self,
+        vm_id: Option<&str>,
+        project: Option<&Path>,
+    ) -> Result<StagedChanges, ClientError> {
+        self.staged_changes(&Request::StagedApply {
+            version: PROTOCOL_VERSION,
+            vm_id: vm_id.map(str::to_string),
+            project: project.map(Path::to_path_buf),
+        })
+    }
+
+    fn staged_changes(&self, request: &Request) -> Result<StagedChanges, ClientError> {
+        let (mut response, stream) = self.request(request)?;
+        let mut all = Vec::new();
+        loop {
+            match response {
+                Response::StagedChanges {
+                    vm_id,
+                    project,
+                    changes,
+                    more,
+                } => {
+                    all.extend(changes);
+                    if !more {
+                        return Ok(StagedChanges {
+                            vm_id,
+                            project,
+                            changes: all,
+                        });
+                    }
+                }
+                Response::Error { message } => return Err(ClientError::Daemon(message)),
+                _ => return Err(ClientError::UnexpectedResponse),
+            }
+            response = read(&stream)?;
+        }
+    }
+
+    /// Move files out of the way that VMs with [`StorageMode::DirectRw`] have
+    /// planted in the project, or in any if there is none given. Returns warnings
+    /// for the user to read, about these and what was found since the last call.
+    ///
+    /// To be called after [`stop`](Self::stop), [`destroy`](Self::destroy), and
+    /// commands that were run without the daemon. The output of
+    /// [`exec`](Self::exec) and [`pty`](Self::pty) already ends with the warnings,
+    /// which are not repeated here.
+    pub fn check_workspace(&self, project: Option<&Path>) -> Result<Vec<String>, ClientError> {
+        let request = Request::CheckWorkspace {
+            version: PROTOCOL_VERSION,
+            project: project.map(Path::to_path_buf),
+        };
+        match self.request(&request)?.0 {
+            Response::WorkspaceChecked { warnings } => Ok(warnings),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub fn status(&self) -> Result<Vec<VmStatus>, ClientError> {
         let version = PROTOCOL_VERSION;
         match self.request(&Request::Status { version })?.0 {
@@ -461,7 +591,21 @@ pub struct VmSession {
     pub egress_active: bool,
     /// Host vsock port of that proxy.
     pub egress_port: Option<u32>,
+    /// What the VM has. 0 if the daemon is too old to tell.
+    pub cpus: u16,
+    pub memory_mib: u32,
+    /// 0 without a data disk.
+    pub disk_mib: u64,
+    pub storage_mode: StorageMode,
     _connection: UnixStream,
+}
+
+/// How the project of a VM differs from what the VM has staged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedChanges {
+    pub vm_id: String,
+    pub project: PathBuf,
+    pub changes: Vec<StagedChange>,
 }
 
 /// A guest port that is reachable on `127.0.0.1:host_port`.
@@ -514,8 +658,8 @@ impl Drop for RunningCommand {
     }
 }
 
-/// Controls a [`RunningCommand`]. Without a terminal, only signals have an
-/// effect.
+/// Controls a [`RunningCommand`]. What does not apply to how it was started has
+/// no effect.
 #[derive(Debug, Clone)]
 pub struct CommandControl {
     writer: Arc<Mutex<UnixStream>>,
@@ -529,6 +673,22 @@ impl CommandControl {
                 data_b64: wire::base64_encode(chunk),
             })
         })
+    }
+
+    /// Send `data` to the standard input of a command started with
+    /// [`DaemonClient::exec_with_stdin`]. Blocks while the command does not read,
+    /// and signals have to wait until then.
+    pub fn stdin(&self, data: &[u8]) -> io::Result<()> {
+        data.chunks(MAX_INPUT_CHUNK).try_for_each(|chunk| {
+            self.send(&PtyClientFrame::ExecStdin {
+                data_b64: wire::base64_encode(chunk),
+            })
+        })
+    }
+
+    /// End that standard input.
+    pub fn close_stdin(&self) -> io::Result<()> {
+        self.send(&PtyClientFrame::ExecStdinEof)
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {

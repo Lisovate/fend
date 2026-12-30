@@ -53,6 +53,8 @@ public struct HelperConfig: Codable, Equatable, Sendable {
     public var initrdPath: String
     public var rootfsPath: String
     public var authImgPath: String
+    /// A writable disk for the workspace or for staged changes.
+    public var dataDiskPath: String?
     public var cmdline: String
     public var cpus: Int
     public var memoryMiB: Int
@@ -69,6 +71,7 @@ public struct HelperConfig: Codable, Equatable, Sendable {
         case initrdPath = "initrd_path"
         case rootfsPath = "rootfs_path"
         case authImgPath = "auth_img_path"
+        case dataDiskPath = "data_disk_path"
         case cmdline
         case cpus
         case memoryMiB = "memory_mib"
@@ -96,6 +99,8 @@ public struct HelperConfig: Codable, Equatable, Sendable {
 // MARK: - Validation
 
 extension HelperConfig {
+    public static let maxShares = 16
+
     public func validate() throws {
         guard (1...64).contains(cpus) else {
             throw HelperError("cpus must be between 1 and 64, got \(cpus)")
@@ -108,16 +113,24 @@ extension HelperConfig {
         try Self.checkPath(initrdPath, "initrd_path")
         try Self.checkPath(rootfsPath, "rootfs_path")
         try Self.checkPath(authImgPath, "auth_img_path")
+        if let dataDiskPath {
+            try Self.checkPath(dataDiskPath, "data_disk_path")
+        }
         try Self.checkSocketPath(vsockConnectSock, "vsock_connect_sock")
         if let consoleLogPath {
             try Self.checkPath(consoleLogPath, "console_log_path")
         }
 
+        // No share is required: with `fend.storage=persistent-disk` the workspace
+        // is on the data disk. In other modes the guest itself refuses to boot
+        // without a workspace share.
+        guard shares.count <= Self.maxShares else {
+            throw HelperError("at most \(Self.maxShares) shares are allowed, got \(shares.count)")
+        }
         var tags = Set<String>()
         for share in shares {
-            // Virtualization.framework rejects longer tags.
-            guard (1...36).contains(share.tag.utf8.count) else {
-                throw HelperError("share tag '\(share.tag)' must be 1 to 36 bytes long")
+            guard Self.isValidTag(share.tag) else {
+                throw HelperError("share tag '\(share.tag)' must be 1 to 32 characters of [a-zA-Z0-9_-]")
             }
             guard tags.insert(share.tag).inserted else {
                 throw HelperError("duplicate share tag '\(share.tag)'")
@@ -144,6 +157,21 @@ extension HelperConfig {
                 throw HelperError("duplicate bridge vsock port \(bridge.vsockPort)")
             }
             try Self.checkSocketPath(bridge.hostUnixSock, "host socket of vsock port \(bridge.vsockPort)")
+        }
+    }
+
+    /// The guest applies the same rule, as it turns tags into directory names.
+    private static func isValidTag(_ tag: String) -> Bool {
+        (1...32).contains(tag.utf8.count) && tag.utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"),
+                 UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"),
+                 UInt8(ascii: "_"), UInt8(ascii: "-"):
+                return true
+            default:
+                return false
+            }
         }
     }
 

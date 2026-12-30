@@ -2,13 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
-/// Vsock port that fendd listens on. Must match Swift's `vsockPort`.
+/// Vsock port that fendd listens on. Must match `crates/fend-core/src/wire.rs`.
 pub const VSOCK_PORT: u32 = 1024;
 
 /// Max payload size (16 MB). Prevents OOM from malformed frames.
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
-// ── Message Types (must match Swift MessageType enum) ───────────────
+// ── Message Types (must match `crates/fend-core/src/wire.rs`) ───────
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +23,11 @@ pub enum MessageType {
     WindowSize = 8,
     NetworkEvent = 9,
     InstallCaCert = 10,
+    /// Asks for the changes of a staged workspace. Answered with `StagedEntry`
+    /// and `StagedData` frames.
+    StagedExport = 11,
+    StagedEntry = 12,
+    StagedData = 13,
     Auth = 15,
 }
 
@@ -39,6 +44,9 @@ impl MessageType {
             8 => Some(Self::WindowSize),
             9 => Some(Self::NetworkEvent),
             10 => Some(Self::InstallCaCert),
+            11 => Some(Self::StagedExport),
+            12 => Some(Self::StagedEntry),
+            13 => Some(Self::StagedData),
             15 => Some(Self::Auth),
             _ => None,
         }
@@ -317,13 +325,15 @@ mod tests {
         assert_eq!(MessageType::from_u8(8), Some(MessageType::WindowSize));
         assert_eq!(MessageType::from_u8(9), Some(MessageType::NetworkEvent));
         assert_eq!(MessageType::from_u8(10), Some(MessageType::InstallCaCert));
+        assert_eq!(MessageType::from_u8(11), Some(MessageType::StagedExport));
+        assert_eq!(MessageType::from_u8(12), Some(MessageType::StagedEntry));
+        assert_eq!(MessageType::from_u8(13), Some(MessageType::StagedData));
         assert_eq!(MessageType::from_u8(15), Some(MessageType::Auth));
     }
 
     #[test]
     fn test_message_type_from_u8_invalid() {
         assert_eq!(MessageType::from_u8(0), None);
-        assert_eq!(MessageType::from_u8(11), None);
         assert_eq!(MessageType::from_u8(14), None);
         assert_eq!(MessageType::from_u8(16), None);
         assert_eq!(MessageType::from_u8(255), None);
@@ -343,7 +353,7 @@ mod tests {
 
     #[test]
     fn test_frame_roundtrip_all_types() {
-        for type_val in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15] {
+        for type_val in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15] {
             let msg_type = MessageType::from_u8(type_val).unwrap();
             let payload = b"test payload";
 

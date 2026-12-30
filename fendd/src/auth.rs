@@ -4,14 +4,16 @@
 //! before any workload can run, removes the device node, and then requires the
 //! token on every connection.
 
+use crate::disks;
 use crate::protocol::{read_frame_limited, AuthMsg, MessageType};
 use crate::vsock::VsockStream;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const AUTH_DEVICE: &str = "/dev/vdb";
+/// Where the auth disk is if the kernel exposes no disk serials.
+const AUTH_FALLBACK_DEVICE: &str = "/dev/vdb";
 const AUTH_CMDLINE_FLAG: &str = "fend.auth=1";
 const AUTH_BLOCK_LEN: usize = 4096;
 const AUTH_BLOCK_PREFIX: &[u8] = b"FEND-AUTH-V1:";
@@ -20,9 +22,6 @@ const TOKEN_LEN: usize = 64;
 /// Upper bound for an Auth frame, so unauthenticated peers can't make fendd
 /// allocate a full-size payload.
 const MAX_AUTH_PAYLOAD: usize = 1024;
-
-/// virtio-blk probing is asynchronous, so the node may appear slightly late.
-const AUTH_DEVICE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Read timeout while a peer has not finished its handshake.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,13 +40,8 @@ pub fn initialize() -> io::Result<()> {
         ));
     }
 
-    let device = Path::new(AUTH_DEVICE);
-    let deadline = Instant::now() + AUTH_DEVICE_TIMEOUT;
-    while !device.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let token = take_token(device)
+    let token = disks::wait_for(disks::AUTH_SERIAL, Some(Path::new(AUTH_FALLBACK_DEVICE)))
+        .and_then(|device| take_token(&device))
         .map_err(|error| io::Error::new(error.kind(), format!("auth disk: {error}")))?;
     BOOT_TOKEN
         .set(token)

@@ -9,6 +9,10 @@
 //! [resources]
 //! max_cpus = 4                 # ceiling files only
 //! max_memory_mib = 8192        # ceiling files only
+//! max_disk_mib = 16384         # ceiling files only
+//! max_vms = 4                  # ceiling files only; VMs running at a time
+//! allowed_storage_modes = ["staged"]   # ceiling files only; direct-rw |
+//!                              # persistent-disk | staged
 //! cpus = 2
 //! memory_mib = 4096
 //!
@@ -53,6 +57,7 @@ use super::{
     BUILTIN_PRESETS, OFFLINE_PRESET,
 };
 use crate::sha256::sha256_hex;
+use crate::storage::StorageMode;
 use crate::toml::{self, Entry, Table, Value};
 
 const ORG_POLICY_PATH: &str = "/etc/fend/policy.toml";
@@ -129,6 +134,11 @@ pub struct PolicyLayer {
     pub memory_mib: Option<u64>,
     pub max_cpus: Option<u32>,
     pub max_memory_mib: Option<u64>,
+    /// The size of a VM's data disk.
+    pub max_disk_mib: Option<u64>,
+    /// How many VMs can be running at a time.
+    pub max_vms: Option<usize>,
+    pub allowed_storage_modes: Option<Vec<StorageMode>>,
     /// The highest permitted mode in a ceiling, the requested one in a project.
     pub network: Option<NetworkMode>,
     pub presets: Vec<String>,
@@ -148,6 +158,7 @@ pub struct PolicyLayer {
 pub struct PolicyOverrides {
     pub cpus: Option<u32>,
     pub memory_mib: Option<u64>,
+    pub disk_mib: Option<u64>,
     pub network: Option<NetworkMode>,
     pub presets: Vec<String>,
     pub allow_hosts: Vec<HostRule>,
@@ -162,12 +173,15 @@ pub struct PolicyOverrides {
 pub struct ResolvedPolicy {
     pub network: NetworkMode,
     pub egress: EgressPolicy,
-    /// Requested resources, already within the maximum. Use [`Self::cpus_or`]
-    /// and [`Self::memory_mib_or`] so that defaults are limited as well.
+    /// Requested resources, already within the maximum. Use [`Self::cpus_or`],
+    /// [`Self::memory_mib_or`] and [`Self::disk_mib_or`] so that defaults are
+    /// limited as well.
     pub cpus: Option<u32>,
     pub memory_mib: Option<u64>,
+    pub disk_mib: Option<u64>,
     pub max_cpus: Option<u32>,
     pub max_memory_mib: Option<u64>,
+    pub max_disk_mib: Option<u64>,
     /// Human-readable list of the requests that were reduced or ignored.
     pub notes: Vec<String>,
 }
@@ -181,6 +195,11 @@ impl ResolvedPolicy {
     pub fn memory_mib_or(&self, default: u64) -> u64 {
         let memory = self.memory_mib.unwrap_or(default);
         self.max_memory_mib.map_or(memory, |max| memory.min(max))
+    }
+
+    pub fn disk_mib_or(&self, default: u64) -> u64 {
+        let disk = self.disk_mib.unwrap_or(default);
+        self.max_disk_mib.map_or(disk, |max| disk.min(max))
     }
 }
 
@@ -205,9 +224,21 @@ impl PolicyLayer {
                 "resources" => {
                     layer.cpus = section.positive("cpus")?;
                     layer.memory_mib = section.positive("memory_mib")?;
-                    section.ceiling_only(kind, &["max_cpus", "max_memory_mib"])?;
+                    section.ceiling_only(
+                        kind,
+                        &[
+                            "max_cpus",
+                            "max_memory_mib",
+                            "max_disk_mib",
+                            "max_vms",
+                            "allowed_storage_modes",
+                        ],
+                    )?;
                     layer.max_cpus = section.positive("max_cpus")?;
                     layer.max_memory_mib = section.positive("max_memory_mib")?;
+                    layer.max_disk_mib = section.positive("max_disk_mib")?;
+                    layer.max_vms = section.positive("max_vms")?;
+                    layer.allowed_storage_modes = section.storage_modes("allowed_storage_modes")?;
                 }
                 "network" => layer.network = section.network_mode("mode", kind)?,
                 "egress" => {
@@ -468,6 +499,28 @@ impl Section {
             .iter()
             .map(|text| {
                 parse(text).map_err(|e| PolicyError::at(line, format!("{}.{key}: {e}", self.name)))
+            })
+            .collect::<Result<_>>()
+            .map(Some)
+    }
+
+    fn storage_modes(&mut self, key: &str) -> Result<Option<Vec<StorageMode>>> {
+        let Some((line, texts)) = self.string_entries(key)? else {
+            return Ok(None);
+        };
+        texts
+            .iter()
+            .map(|text| {
+                StorageMode::parse(text).ok_or_else(|| {
+                    PolicyError::at(
+                        line,
+                        format!(
+                            "{}.{key}: invalid mode {text:?}; use direct-rw, persistent-disk or \
+                             staged",
+                            self.name
+                        ),
+                    )
+                })
             })
             .collect::<Result<_>>()
             .map(Some)
@@ -767,6 +820,12 @@ pub fn resolve_policy(
         [org.max_memory_mib, user.max_memory_mib],
         &mut notes,
     );
+    let (disk_mib, max_disk_mib) = limit(
+        "disk_mib",
+        cli.disk_mib,
+        [org.max_disk_mib, user.max_disk_mib],
+        &mut notes,
+    );
 
     // A flag is on if anyone turned it on, unless a ceiling says `false`.
     let mut flag = |key: &str, get: fn(&PolicyLayer) -> Option<bool>, cli: Option<bool>| {
@@ -904,8 +963,10 @@ pub fn resolve_policy(
         },
         cpus,
         memory_mib,
+        disk_mib,
         max_cpus,
         max_memory_mib,
+        max_disk_mib,
         notes,
     })
 }
@@ -1024,6 +1085,25 @@ mod tests {
         // The caller's own defaults are limited too.
         let policy = resolve(org, user, "");
         assert_eq!((policy.cpus_or(8), policy.memory_mib_or(4096)), (4, 2048));
+    }
+
+    #[test]
+    fn disks_never_exceed_the_lowest_maximum() {
+        let maximum = |max: u64| format!("[resources]\nmax_disk_mib = {max}");
+        let cli = PolicyOverrides {
+            disk_mib: Some(9000),
+            ..Default::default()
+        };
+        let policy = resolve_with(&maximum(2000), &maximum(1000), "", &cli);
+        assert_eq!((policy.disk_mib, policy.disk_mib_or(1)), (Some(1000), 1000));
+        assert_eq!(
+            policy.notes,
+            ["disk_mib 9000 reduced to the maximum of 1000"]
+        );
+
+        let policy = resolve(&maximum(2000), "", "");
+        assert_eq!((policy.disk_mib, policy.disk_mib_or(4096)), (None, 2000));
+        assert_eq!(resolve("", "", "").disk_mib_or(4096), 4096);
     }
 
     #[test]
@@ -1402,6 +1482,10 @@ mod tests {
             "[resources]\ncpus = 1.5",
             "[resources]\ncpus = 4294967296",
             "[resources]\nmemory_mib = \"2GB\"",
+            "[resources]\nmax_disk_mib = 0",
+            "[resources]\nmax_vms = -1",
+            "[resources]\nallowed_storage_modes = \"staged\"",
+            "[resources]\nallowed_storage_modes = [\"overlay\"]",
         ] {
             for kind in [LayerKind::Ceiling, LayerKind::Project] {
                 assert!(PolicyLayer::parse(content, kind).is_err(), "{content:?}");
@@ -1410,6 +1494,9 @@ mod tests {
         for ceiling_only in [
             "[resources]\nmax_cpus = 4",
             "[resources]\nmax_memory_mib = 4",
+            "[resources]\nmax_disk_mib = 4",
+            "[resources]\nmax_vms = 4",
+            "[resources]\nallowed_storage_modes = [\"direct-rw\", \"persistent-disk\", \"staged\"]",
             "[egress]\nallowed_presets = []",
             "[egress]\nallowed_hosts_ceiling = []",
         ] {

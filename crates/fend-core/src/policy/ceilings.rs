@@ -10,6 +10,7 @@ use super::layers::{resolve_ceilings, Result};
 use super::{
     EgressPolicy, LayerKind, NetworkMode, PolicyError, PolicyLayer, PolicyPaths, OFFLINE_PRESET,
 };
+use crate::storage::StorageMode;
 
 /// Where the org and user policies are read from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +54,19 @@ impl PolicyCeilings {
         [("org", &self.org), ("user", &self.user)]
     }
 
+    /// How many VMs can be running at a time, if that is limited.
+    pub fn max_vms(&self) -> Option<usize> {
+        let limits = self.layers().map(|(_, layer)| layer.max_vms);
+        limits.into_iter().flatten().min()
+    }
+
+    pub fn allowed_storage_modes(&self) -> Vec<StorageMode> {
+        let mut modes = StorageMode::ALL.to_vec();
+        // Without a disk, its size is no problem.
+        modes.retain(|mode| self.check_storage(*mode, 0).is_ok());
+        modes
+    }
+
     pub fn check_resources(&self, cpus: u32, memory_mib: u64) -> Result<()> {
         for (source, layer) in self.layers() {
             if let Some(max) = layer.max_cpus.filter(|max| cpus > *max) {
@@ -63,6 +77,43 @@ impl PolicyCeilings {
             if let Some(max) = layer.max_memory_mib.filter(|max| memory_mib > *max) {
                 return Err(PolicyError::new(format!(
                     "{memory_mib} MiB of memory exceed the {source} policy's maximum of {max}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check how a VM stores its data, and the size of its data disk (0 for none).
+    pub fn check_storage(&self, mode: StorageMode, disk_mib: u64) -> Result<()> {
+        for (source, layer) in self.layers() {
+            let allowed = layer.allowed_storage_modes.as_ref();
+            if let Some(allowed) = allowed.filter(|allowed| !allowed.contains(&mode)) {
+                let names: Vec<_> = allowed.iter().map(|mode| mode.as_str()).collect();
+                return Err(PolicyError::new(format!(
+                    "storage mode {} is not allowed by the {source} policy, which allows {}",
+                    mode.as_str(),
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                )));
+            }
+            if let Some(max) = layer.max_disk_mib.filter(|max| disk_mib > *max) {
+                return Err(PolicyError::new(format!(
+                    "a disk of {disk_mib} MiB exceeds the {source} policy's maximum of {max}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether another VM can be started while `running` are up.
+    pub fn check_vm_count(&self, running: usize) -> Result<()> {
+        for (source, layer) in self.layers() {
+            if let Some(max) = layer.max_vms.filter(|max| running >= *max) {
+                return Err(PolicyError::new(format!(
+                    "{running} VMs are running, and the {source} policy's maximum is {max}"
                 )));
             }
         }
@@ -187,6 +238,8 @@ mod tests {
     fn without_ceilings_everything_is_possible() {
         let none = PolicyCeilings::default();
         none.check_resources(u32::MAX, u64::MAX).unwrap();
+        none.check_storage(StorageMode::Staged, u64::MAX).unwrap();
+        none.check_vm_count(usize::MAX).unwrap();
         none.check_network(NetworkMode::Direct).unwrap();
         none.check_external_proxy().unwrap();
         let mut policy = allowing(&["a.com", "1.1.1.1:22"]);
@@ -209,6 +262,33 @@ mod tests {
         let offline = ceilings("", "[egress]\npresets = [\"offline\"]");
         assert_refused(offline.check_network(NetworkMode::Proxy), "maximum of off");
         offline.check_network(NetworkMode::Off).unwrap();
+    }
+
+    #[test]
+    fn storage_and_vm_counts_are_capped_by_both_layers() {
+        let limit = "[resources]\nmax_disk_mib = 100\nmax_vms = 2\n\
+                     allowed_storage_modes = [\"staged\", \"persistent-disk\"]";
+        for (source, ceilings) in [("org", ceilings(limit, "")), ("user", ceilings("", limit))] {
+            ceilings.check_storage(StorageMode::Staged, 100).unwrap();
+            assert_refused(ceilings.check_storage(StorageMode::Staged, 101), source);
+            assert_refused(
+                ceilings.check_storage(StorageMode::DirectRw, 0),
+                &format!("the {source} policy, which allows staged, persistent-disk"),
+            );
+            ceilings.check_vm_count(1).unwrap();
+            assert_refused(ceilings.check_vm_count(2), source);
+        }
+        let nothing = ceilings("[resources]\nallowed_storage_modes = []", "");
+        assert_refused(nothing.check_storage(StorageMode::Staged, 1), "allows none");
+        assert_eq!(nothing.allowed_storage_modes(), []);
+
+        let other = "[resources]\nmax_vms = 1\nallowed_storage_modes = [\"direct-rw\", \"staged\"]";
+        let both = ceilings(limit, other);
+        assert_eq!(both.max_vms(), Some(1));
+        assert_eq!(both.allowed_storage_modes(), [StorageMode::Staged]);
+        let none = PolicyCeilings::default();
+        assert_eq!(none.max_vms(), None);
+        assert_eq!(none.allowed_storage_modes(), StorageMode::ALL);
     }
 
     #[test]
@@ -269,6 +349,7 @@ mod tests {
         let layers = [
             "",
             "[resources]\nmax_cpus = 2\nmax_memory_mib = 1024\n[network]\nmode = \"direct\"",
+            "[resources]\nmax_disk_mib = 50\nallowed_storage_modes = [\"staged\"]",
             "[network]\nmode = \"off\"",
             "[egress]\npresets = [\"offline\"]",
             "[egress]\npresets = [\"npm\"]\nallowed_presets = [\"npm\"]\ndeny_hosts = [\"*.b.com\"]",
@@ -287,6 +368,7 @@ mod tests {
                     let overrides = PolicyOverrides {
                         cpus: Some(8),
                         memory_mib: Some(4096),
+                        disk_mib: Some(4096),
                         network: Some(mode),
                         presets: vec!["npm".to_string()],
                         allow_hosts: rules(&["*.a.com", "x.a.com:443", "b.com:80", "1.1.1.1"]),
@@ -302,6 +384,9 @@ mod tests {
                     let context = format!("{org}\n{user}\n{policy:?}");
                     ceilings
                         .check_resources(policy.cpus_or(8), policy.memory_mib_or(4096))
+                        .expect(&context);
+                    ceilings
+                        .check_storage(StorageMode::Staged, policy.disk_mib_or(4096))
                         .expect(&context);
                     ceilings.check_network(policy.network).expect(&context);
                     if policy.network == NetworkMode::Proxy {

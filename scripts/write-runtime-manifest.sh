@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Generate crates/fend-core/src/runtime_manifest.rs with the version, bundle
-# name, and SHA256 baked in. Called by release.yml during the macOS and Linux
-# build jobs, before `cargo build`, so the released binaries already know
-# exactly which tarball to fetch and exactly what to verify it against.
+# Generate crates/fend-core/src/runtime_bundle/<target>.rs with the version,
+# bundle name, and SHA256s baked in. Called by release.yml during the macOS and
+# Linux build jobs, before `cargo build`, so each released binary already knows
+# exactly which tarball to fetch and exactly what to verify it against. A binary
+# only contains the file of its own target.
 #
-# The generated module must expose the same items as the committed dev
+# The generated module must declare the same items as the committed dev
 # placeholder, or release builds stop compiling.
 #
 # Runs on macOS runners, so keep it compatible with bash 3.2.
@@ -14,9 +15,13 @@ set -euo pipefail
 # Keep the [A-Za-z] ranges below ASCII-only.
 export LC_ALL=C
 
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+TARGET=""
 VERSION=""
 BUNDLE=""
 SHA256=""
+MANIFEST_SHA256=""
 OUTPUT=""
 
 usage() {
@@ -24,12 +29,15 @@ usage() {
 usage: ./scripts/write-runtime-manifest.sh [options]
 
 options:
-  --version VERSION    Fend version, no leading v (e.g. 0.1.0-alpha.3).
-  --bundle FILENAME    Bundle filename uploaded to the GH Release.
-                       Must end in -v<VERSION>.tar.xz.
-  --sha256 HEX         SHA256 of the bundle (64 lowercase hex chars).
-  --output PATH        Path of the generated Rust file.
-  -h, --help           Show this help.
+  --target TARGET         darwin-arm64 or linux-x86_64.
+  --version VERSION       Fend version, no leading v (e.g. 0.1.0-alpha.3).
+  --bundle FILENAME       Bundle filename uploaded to the GH Release. Must be
+                          fend-runtime-<TARGET>-v<VERSION>.tar.xz.
+  --sha256 HEX            SHA256 of the bundle (64 lowercase hex chars).
+  --manifest-sha256 HEX   SHA256 of the manifest.json in the bundle.
+  --output PATH           Path of the generated Rust file. Default: the
+                          placeholder of the target in crates/fend-core.
+  -h, --help              Show this help.
 
 environment:
   FEND_RELEASE_OWNER_REPO   GitHub owner/repo hosting the release.
@@ -45,12 +53,14 @@ die() {
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --version|--bundle|--sha256|--output)
+        --target|--version|--bundle|--sha256|--manifest-sha256|--output)
             [ $# -ge 2 ] || die "$1 needs a value"
             case "$1" in
+                --target) TARGET="$2" ;;
                 --version) VERSION="$2" ;;
                 --bundle) BUNDLE="$2" ;;
                 --sha256) SHA256="$2" ;;
+                --manifest-sha256) MANIFEST_SHA256="$2" ;;
                 --output) OUTPUT="$2" ;;
             esac
             shift 2
@@ -59,57 +69,61 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+[ -n "$TARGET" ] || die "--target is required"
 [ -n "$VERSION" ] || die "--version is required"
 [ -n "$BUNDLE" ] || die "--bundle is required"
 [ -n "$SHA256" ] || die "--sha256 is required"
-[ -n "$OUTPUT" ] || die "--output is required"
+[ -n "$MANIFEST_SHA256" ] || die "--manifest-sha256 is required"
+
+case "$TARGET" in
+    darwin-arm64) VARIANT="DarwinArm64"; MODULE="darwin_arm64"; HOST="macOS on Apple silicon" ;;
+    linux-x86_64) VARIANT="LinuxX86_64"; MODULE="linux_x86_64"; HOST="Linux on x86_64" ;;
+    *) die "--target must be darwin-arm64 or linux-x86_64, got: $(printf '%q' "$TARGET")" ;;
+esac
+OUTPUT="${OUTPUT:-${PROJECT_ROOT}/crates/fend-core/src/runtime_bundle/${MODULE}.rs}"
 
 OWNER_REPO="${FEND_RELEASE_OWNER_REPO:-Lisovate/fend}"
 
 # These values are written into Rust string literals. The patterns only allow
 # characters that cannot end a literal, start an escape, or add a line.
 VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-BUNDLE_RE='^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.xz$'
 SHA256_RE='^[a-f0-9]{64}$'
 OWNER_REPO_RE='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9._-]*$'
 
 [[ "$VERSION" =~ $VERSION_RE ]] \
     || die "--version must be semver without a leading v, got: $(printf '%q' "$VERSION")"
-[[ "$BUNDLE" =~ $BUNDLE_RE ]] \
-    || die "--bundle must be a plain .tar.xz filename, got: $(printf '%q' "$BUNDLE")"
-[[ "$BUNDLE" == *"-v${VERSION}.tar.xz" ]] \
-    || die "--bundle $BUNDLE does not match --version $VERSION"
+[ "$BUNDLE" = "fend-runtime-${TARGET}-v${VERSION}.tar.xz" ] \
+    || die "--bundle $(printf '%q' "$BUNDLE") does not match --target $TARGET and --version $VERSION"
 [[ "$SHA256" =~ $SHA256_RE ]] \
     || die "--sha256 must be 64 lowercase hex chars, got: $(printf '%q' "$SHA256")"
+[[ "$MANIFEST_SHA256" =~ $SHA256_RE ]] \
+    || die "--manifest-sha256 must be 64 lowercase hex chars, got: $(printf '%q' "$MANIFEST_SHA256")"
 [[ "$OWNER_REPO" =~ $OWNER_REPO_RE ]] \
     || die "FEND_RELEASE_OWNER_REPO must be owner/repo, got: $(printf '%q' "$OWNER_REPO")"
 
 URL="https://github.com/${OWNER_REPO}/releases/download/v${VERSION}/${BUNDLE}"
 
-# SCHEMA_VERSION is the newest bundle schema this binary accepts. Keep it in
-# step with schema_version in scripts/build-runtime-bundle.sh. Version 2: fendd
-# refuses to boot without the per-boot auth disk (auth.img).
 mkdir -p "$(dirname "$OUTPUT")"
 cat > "$OUTPUT" <<EOF
+//! The guest runtime that belongs to this fend for ${HOST}.
+//!
 //! Generated by scripts/write-runtime-manifest.sh during release.yml.
-//! Do not edit by hand. The SHA256 is the hash of the runtime bundle
+//! Do not edit by hand. The hashes are those of the runtime bundle
 //! published as a release asset alongside this binary, baked in at
 //! build time so first-run verification needs no out-of-band trust.
 
+pub const TARGET: super::RuntimeTarget = super::RuntimeTarget::${VARIANT};
 pub const RUNTIME_VERSION: &str = "${VERSION}";
 pub const BUNDLE_NAME: &str = "${BUNDLE}";
 pub const BUNDLE_SHA256: &str = "${SHA256}";
 pub const BUNDLE_URL: &str = "${URL}";
-pub const SCHEMA_VERSION: u32 = 2;
-
-/// True if this binary was built without a release-time runtime pin.
-pub fn is_dev_build() -> bool {
-    RUNTIME_VERSION == "dev" || BUNDLE_SHA256.is_empty()
-}
+pub const MANIFEST_SHA256: &str = "${MANIFEST_SHA256}";
 EOF
 
 echo "fend: wrote $OUTPUT"
-echo "  version: $VERSION"
-echo "  bundle:  $BUNDLE"
-echo "  sha256:  $SHA256"
-echo "  url:     $URL"
+echo "  target:   $TARGET"
+echo "  version:  $VERSION"
+echo "  bundle:   $BUNDLE"
+echo "  sha256:   $SHA256"
+echo "  manifest: $MANIFEST_SHA256"
+echo "  url:      $URL"

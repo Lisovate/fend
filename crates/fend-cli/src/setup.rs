@@ -2,10 +2,10 @@
 
 use std::env::consts;
 
-use fend_core::bootstrap::{self, BootstrapOptions};
+use fend_core::bootstrap;
 use fend_core::doctor::{self, DoctorReport};
-use fend_core::macos_bootstrap::{self, MacosBootstrapOptions};
 use fend_core::policy::NetworkMode;
+use fend_core::runtime_bundle::{self, RuntimeBundleOptions};
 use fend_core::tools;
 
 use crate::cli::SetupOptions;
@@ -13,26 +13,11 @@ use crate::paths::HostPaths;
 
 /// Prepare what is missing, or everything that `options` ask for. True if
 /// there was something to do.
+///
+/// The runtime is downloaded as a whole, so asking for any part of it again
+/// means all of it. It does not include Claude Code.
 pub fn ensure_runtime(paths: &HostPaths, options: &SetupOptions) -> Result<bool, String> {
-    if cfg!(target_os = "macos") {
-        return setup_macos_runtime(paths, options);
-    }
-    let options = BootstrapOptions {
-        runtime_dir: paths.runtime_dir.clone(),
-        work_dir: bootstrap::default_work_dir(&paths.home),
-        tools_dir: paths.tools_dir.clone(),
-        rebuild_rootfs: options.rebuild_rootfs,
-        force_downloads: options.force_downloads,
-        skip_claude: options.skip_claude,
-        verbose: options.verbose,
-    };
-    bootstrap::ensure_linux_runtime(&options).map(|report| report.bootstrapped)
-}
-
-/// The runtime for macOS is downloaded as a whole, so asking for any part of it
-/// again means all of it. It does not include Claude Code.
-fn setup_macos_runtime(paths: &HostPaths, options: &SetupOptions) -> Result<bool, String> {
-    let report = macos_bootstrap::ensure_macos_runtime(&MacosBootstrapOptions {
+    let report = runtime_bundle::ensure_runtime(&RuntimeBundleOptions {
         runtime_dir: paths.runtime_dir.clone(),
         force: options.rebuild_rootfs || options.force_downloads,
         verbose: options.verbose,
@@ -113,7 +98,7 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use fend_core::backend::RuntimeArtifacts;
-    use fend_core::runtime_manifest;
+    use fend_core::runtime_bundle::RuntimeTarget;
 
     fn paths(dir: &TempDir) -> HostPaths {
         HostPaths {
@@ -131,14 +116,15 @@ mod tests {
             std::fs::write(path, "x").unwrap();
         }
         let manifest = format!(
-            r#"{{"schema_version": {}, "runtime_version": "{}"}}"#,
-            runtime_manifest::SCHEMA_VERSION,
-            runtime_manifest::RUNTIME_VERSION
+            r#"{{"schema_version": {}, "runtime_version": "{}", "target": "{}"}}"#,
+            runtime_bundle::SCHEMA_VERSION,
+            runtime_bundle::RUNTIME_VERSION,
+            RuntimeTarget::HOST.name()
         );
         std::fs::write(paths.runtime_dir.join("manifest.json"), manifest).unwrap();
     }
 
-    /// Anything else would download Claude Code on macOS.
+    /// Anything else would download Claude Code.
     fn without_claude() -> SetupOptions {
         SetupOptions {
             skip_claude: true,
@@ -146,28 +132,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn existing_files_need_no_setup() {
-        let dir = TempDir::new();
-        let paths = paths(&dir);
-        add_runtime(&paths);
-        assert_eq!(ensure_runtime(&paths, &without_claude()), Ok(false));
-    }
-
-    /// Then macOS setup does not look at the directories of these tests.
-    fn overrides_runtime() -> bool {
-        std::env::var_os(macos_bootstrap::RUNTIME_DIR_ENV).is_some_and(|dir| !dir.is_empty())
+    /// Release builds would start a download in these tests. With the variable,
+    /// setup would not look at the directories of the tests.
+    fn can_test_setup() -> bool {
+        runtime_bundle::is_dev_build()
+            && std::env::var_os(runtime_bundle::RUNTIME_DIR_ENV).is_none_or(|dir| dir.is_empty())
     }
 
     #[test]
-    fn macos_setup_accepts_an_installed_runtime() {
-        if overrides_runtime() {
+    fn installed_runtime_needs_no_setup() {
+        if !can_test_setup() {
             return;
         }
         let dir = TempDir::new();
         let paths = paths(&dir);
         add_runtime(&paths);
-        assert_eq!(setup_macos_runtime(&paths, &without_claude()), Ok(false));
+        assert_eq!(ensure_runtime(&paths, &without_claude()), Ok(false));
         assert!(!paths.tools_dir.exists());
 
         // Claude Code that is already there is kept, without a download.
@@ -175,21 +155,20 @@ mod tests {
         std::fs::create_dir_all(&claude_dir).unwrap();
         std::fs::write(claude_dir.join("claude"), "x").unwrap();
         let options = SetupOptions::default();
-        assert_eq!(setup_macos_runtime(&paths, &options), Ok(false));
+        assert_eq!(ensure_runtime(&paths, &options), Ok(false));
         let claude = std::fs::read_to_string(claude_dir.join("claude"));
         assert_eq!(claude.unwrap(), "x");
     }
 
-    /// Other builds would start a download here.
     #[test]
-    fn macos_setup_of_development_builds_says_what_is_missing() {
-        if !runtime_manifest::is_dev_build() || overrides_runtime() {
+    fn setup_of_development_builds_says_what_is_missing() {
+        if !can_test_setup() {
             return;
         }
         let dir = TempDir::new();
         let paths = paths(&dir);
         let options = without_claude();
-        let error = setup_macos_runtime(&paths, &options).unwrap_err();
+        let error = ensure_runtime(&paths, &options).unwrap_err();
         assert!(error.contains(paths.runtime_dir.to_str().unwrap()));
 
         add_runtime(&paths);
@@ -203,7 +182,7 @@ mod tests {
                 ..options
             },
         ] {
-            let error = setup_macos_runtime(&paths, &force).unwrap_err();
+            let error = ensure_runtime(&paths, &force).unwrap_err();
             assert!(error.contains("forced"), "{error}");
         }
     }

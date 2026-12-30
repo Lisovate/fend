@@ -77,13 +77,14 @@ impl HostPaths {
         let state_dir = ipc::default_state_dir();
         let approvals = self.approvals();
         for own in [
+            &self.home,
             &self.runtime_dir,
             &self.tools_dir,
             &self.cache_dir,
             &state_dir,
             approvals.dir(),
             user_policy,
-        ] as [&Path; 6]
+        ] as [&Path; 7]
         {
             let own = canonical(own);
             if own.starts_with(workspace) || workspace.starts_with(&own) {
@@ -192,6 +193,9 @@ mod tests {
             "home/.fend",
             "home/.fend/tools/x",
             "home/.fend/approved-policies",
+            "home/.fend/disks",
+            "home/.fend/quarantine",
+            "home/.fend/staged",
             "config",
         ] {
             let error = check(name).unwrap_err();

@@ -1,342 +1,292 @@
-![CI](https://github.com/Lisovate/fend/actions/workflows/ci.yml/badge.svg) [![npm](https://img.shields.io/npm/v/@fendsh/cli/alpha?label=npm)](https://www.npmjs.com/package/@fendsh/cli) [![downloads](https://img.shields.io/npm/dm/@fendsh/cli?label=downloads%2Fmonth)](https://www.npmjs.com/package/@fendsh/cli) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg) ![Platform: macOS%20arm64](https://img.shields.io/badge/platform-macOS%20arm64-111827) ![Status: alpha](https://img.shields.io/badge/status-alpha-f59e0b)
+![CI](https://github.com/Lisovate/fend/actions/workflows/ci.yml/badge.svg) [![npm](https://img.shields.io/npm/v/@fendsh/cli/alpha?label=npm)](https://www.npmjs.com/package/@fendsh/cli) [![downloads](https://img.shields.io/npm/dm/@fendsh/cli?label=downloads%2Fmonth)](https://www.npmjs.com/package/@fendsh/cli) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg) ![Platforms: macOS arm64, Linux x86_64](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Linux%20x86__64-111827) ![Status: alpha](https://img.shields.io/badge/status-alpha-f59e0b)
 
 # fend
 
-**Fend off risky dependencies.** A sandboxed runtime for `npm install` and friends.
-
-`npm install` still runs arbitrary third-party code as your user, and recent supply-chain attacks have shown how little friction that takes in practice. Incidents around packages used by teams depending on Axios, Bitwarden CLI, and SAP's Mini Shai-Hulud demonstrate the same pattern: once install-time code executes on the host, secrets and developer environments are in scope. Existing tooling mostly catches known bad packages after the fact. Fend takes the opposite approach and assumes package execution is hostile by default.
+**Fend off risky dependencies.** Fend runs `npm install`, dev servers, tests and
+coding agents in a small virtual machine that sees your project and nothing else
+of your computer.
 
 ```bash
-fend npm install        # runs npm install inside a micro-VM
-fend npm run dev        # dev server is sandboxed too; ports forward back
-fend audit              # OSV.dev advisory check across the lockfile
-fend audit --fix        # propose + apply safe upgrades
+fend --preset npm npm install           # install in a VM that can only reach the npm registry
+fend --forward-port 3000 npm run dev    # dev server in the VM, reachable on localhost:3000
+fend --network off npm test             # no network at all
+fend audit                              # check the lockfile against OSV.dev
 ```
 
-> **Status: alpha.** macOS Apple Silicon is the only released platform today
-> — `npm install -g @fendsh/cli` gets you a Developer ID signed and Apple
-> notarized binary. The Swift CLI, the Rust guest agent, the warm-VM daemon,
-> port forwarding, the shell hook, and the audit flow all work end-to-end.
-> Linux x86_64 has a working Rust path in the repo (real QEMU/KVM validation
-> on Arch, runtime bootstrap, port forwarding, npm pack/install) but is not
-> yet published. Windows remains roadmap-only.
-
----
+> **Status: alpha.** This README describes the code in this repository.
+> `0.1.0-alpha.2`, the version on npm, is older: it is for macOS only and has
+> another command line, without most of what follows. Until the next release,
+> [build from source](#build-from-source) to get what is described here.
 
 ## Why
 
-When you run `npm install`, any package can define `preinstall`/`postinstall` scripts that execute arbitrary code with your full user permissions. A rogue dep can silently read `~/.ssh/id_rsa`, `~/.aws/credentials`, scan for `.env` files, install background processes, hit the macOS Keychain — anything your account can touch.
+Any package can run code on your computer when you install it, with everything
+your account may do: read `~/.ssh` and `~/.aws`, collect `.env` files, leave a
+process running. Advisory databases only know about attacks that somebody has
+already found.
 
-`npm audit` only catches *known* CVEs. Node's experimental permission model is opt-in and unused. macOS protects system files but your home directory — where the valuable stuff lives — is wide open.
+Fend assumes that the code is hostile and keeps it away from your computer. You
+edit your project as usual. What runs, runs in a VM with a kernel of its own, and
+that VM has:
 
-**fend assumes everything is hostile and isolates execution from your machine.** Your code stays native and you edit it normally. The moment something needs to *execute* — `npm install`, `npm run dev`, `npm test` — it runs inside a lightweight micro-VM with VirtioFS access to *only* the project directory. Nothing else on your machine is reachable.
+- **Your project directory**, and no other directory with your files in it.
+- **No network card.** The only way out is a proxy on the host, which allows no
+  host until you say so.
+- **No secrets.** Your environment variables are not passed on, except for
+  harmless ones such as `TERM` and `LANG`. Files in the project are visible,
+  though, and that includes its `.env` files.
 
-This is the browser security model applied to local development.
+[SECURITY.md](./SECURITY.md) says what this protects against and what it does
+not.
 
----
+## Requirements
+
+| | macOS | Linux |
+|---|---|---|
+| Hardware | Apple silicon | x86_64 with KVM |
+| System | macOS 14 or newer | `/dev/kvm` and `/dev/vhost-vsock` accessible to your user |
+| Hypervisor | Virtualization.framework, part of macOS | QEMU |
+| File sharing | Part of macOS | `virtiofsd`, plus `unshare` and subordinate IDs to run it without root |
+| Other | | `passt`, only for `--network direct` |
+
+You do not need Docker. The guest kernel and root filesystem come as a prebuilt
+bundle from GitHub Releases, whose SHA-256 is compiled into `fend`. Node.js, Bun
+and Claude Code for the VM are downloaded separately and checked as well. On
+Linux nothing of this needs root; if your distribution's `virtiofsd` is too old
+to run that way (Ubuntu 24.04's is), point `FEND_VIRTIOFSD` to a newer one.
+
+`fend doctor` checks all of this.
 
 ## Quickstart
 
-Requires macOS 13+ on Apple Silicon and Node.js 18+ for the npm install path.
+```bash
+npm install -g @fendsh/cli    # needs Node.js 18 or newer; see the status note above
+
+fend --version          # 0.1.0-alpha.2
+fend doctor             # what is missing on this computer
+fend setup              # download the runtime now, instead of with the first command
+```
+
+npm packages for Linux are paused. Releases have a tarball with the Linux
+binaries instead.
+
+Then put `fend` in front of a command:
 
 ```bash
-# install — signed and Apple notarized binary
-npm install -g @fendsh/cli
-
-# first run auto-prepares the guest runtime (~1.5 GB, one-time, cached in
-# ~/.fend/runtime/ after that)
-fend npm install
-
-# everything else is just `fend <command>`
-fend npm run dev        # dev server runs in the VM, port 3000 forwards to host
+cd my-project
+fend --preset npm npm install
 fend npm test
 fend node scripts/seed.js
-fend --network off npm test
+fend shell                    # a shell in the VM
 ```
 
-Verify the install:
+The project is at `/workspace` in the VM. The first command boots the VM, and
+later ones reuse it until it has been idle for 30 minutes. `fend status` lists
+the running VMs, `fend log` shows which hosts they have tried to reach, and
+`fend stop` stops the one of this project.
+
+Options for `fend` go before the command: `fend --network off npm test`.
+`fend help <command>` lists them all.
+
+## Network
+
+| `--network` | The VM can reach |
+|---|---|
+| `proxy` (default) | Allowed hosts, through the proxy on the host |
+| `off` | Nothing |
+| `direct` | Everything, over NAT. No host rules apply |
+
+In `proxy` mode **nothing is allowed by default**. Allow hosts by name, or with
+presets for common registries:
 
 ```bash
-fend --version          # 0.1.0-alpha.2
-fend doctor             # checks kernel, runtime, daemon, config
+fend --preset npm --allow-host api.example.com npm install
+fend --preset pypi --allow-host '*.example.org' --deny-host ads.example.org make
+fend policy --list-presets
 ```
 
-### Shell hook (no prefix)
+The presets are `npm`, `bun`, `pypi`, `cargo`, `go`, `github`, `claude`, `codex`,
+`opencode`, and `offline`, which turns the network off.
 
-If you don't want to type `fend` every time, install the shell hook:
+A rule without a port stands for port 443. `*.example.org` covers subdomains, but
+not `example.org` itself, and denied hosts win over allowed ones. The proxy also
+refuses hosts that resolve to private, loopback, link-local and cloud metadata
+addresses, even if their names are allowed.
 
-```bash
-# zsh
-echo 'eval "$(fend hook zsh)"' >> ~/.zshrc
+If you have a filtering proxy of your own, `--egress-proxy-sock <path>` hands the
+connections to its Unix socket, and it decides about them instead of the rules
+above. `--ca-cert <file>` makes tools in the VM trust its certificate.
 
-# bash
-echo 'eval "$(fend hook bash)"' >> ~/.bashrc
+### Policy files
 
-# then in any project
-cd my-project
-fend on                  # npm/bun/pnpm/yarn/node/python now route through fend
-npm install              # sandboxed
-npm run dev              # sandboxed
-fend off                 # back to normal
-```
+Settings that you do not want to repeat go into a file:
 
-### Audit
-
-`fend audit` queries [OSV.dev](https://osv.dev/) for advisories against everything in your `package-lock.json` and prints a unified report:
-
-```bash
-fend audit               # report only
-fend audit --fix         # apply safe in-range upgrades + overrides
-fend audit --fix --force # also apply major-version bumps
-fend audit --json        # structured output for CI
-```
-
-The audit also runs automatically before `fend npm install`. Findings show up as:
-
-```
-warn  3 advisories found  worst HIGH
-  packages  2 of 412 packages
-  duration  1.1s
-
-Package   Current  Fix                 Worst     Advisories
-minimist  1.2.0    1.2.6 override      HIGH      GHSA-xvch-5gv4-984h
-lodash    3.10.1   4.17.21 needs --force CRITICAL GHSA-jf85-cpcp-j695
-
-  HIGH minimist: Prototype pollution in minimist [GHSA-xvch-5gv4-984h]
-  CRITICAL lodash: Prototype pollution in defaultsDeep [GHSA-jf85-cpcp-j695]
-
-info  fix plan  1 auto-fixable, 1 major bump (--force)
-```
-
-### Planned: AI-assisted package review
-
-Fend's install flow is designed to support a future AI review gate between
-`npm install --ignore-scripts` and `npm rebuild`: install packages without
-lifecycle scripts first, collect evidence about risky/new/scripted packages,
-ask an AI reviewer for a structured verdict, then decide whether scripts should
-run.
-
-The first integration target is [`agent-ws`](https://www.npmjs.com/package/agent-ws),
-a local WebSocket bridge for Claude Code and Codex CLI. That keeps provider
-tokens outside Fend by default and lets users reuse their existing CLI agent
-authentication. The intended role is advisory/gating support — AI can explain
-and flag suspicious dependency behavior, but it cannot prove a package is safe.
-
-Likely review inputs:
-
-- new or changed packages from the lockfile
-- lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`)
-- selected package files such as `package.json` and install scripts
-- OSV audit findings
-- network and filesystem evidence from the sandbox
-
-Possible future config shape:
+| File | Written by | Can |
+|---|---|---|
+| `/etc/fend/policy.toml` | Your organisation | Set defaults and limits |
+| `~/.config/fend/policy.toml` | You | Set defaults and limits |
+| `.fend.toml` in the project | The project | Ask for settings within these limits |
 
 ```toml
-[ai]
-enabled = false
-provider = "agent-ws"               # agent-ws | openai | anthropic
-url = "ws://localhost:9999"
-token_env = "FEND_AGENT_WS_TOKEN"
-mode = "report"                     # report | warn | block
-scope = "risky"                     # risky | new | direct | all
-max_packages = 25
+# ~/.config/fend/policy.toml
+[egress]
+presets = ["npm"]                    # now `fend npm install` works as it is
+deny_hosts = ["telemetry.example.com"]
+
+[resources]
+memory_mib = 4096
+max_memory_mib = 8192                # no project and no option can go above this
 ```
-
-### Run Claude Code sandboxed
-
-```bash
-fend claude              # runs `claude` with your Anthropic OAuth token injected,
-                         # nothing else from your machine reachable
-fend claude <cmd>        # run anything else with the same env
-```
-
----
-
-## Configuration
-
-Drop a `.fend.toml` at the project root. Every field is optional.
 
 ```toml
+# .fend.toml
 [runtime]
-node = "22"                          # pin the Node version inside the VM
-bun  = "1.1"
+node = "22.12.0"
 
-[vm]
-cpus = 2
-memory = "2GB"
+[egress]
+allow_hosts = ["api.example.com"]
 
-[network]
-mode = "proxy"                      # proxy | off
-
-[watch]
-mode = "auto"                       # auto | native | polling | mirror
-poll_interval_ms = 500              # used when polling is active
-
-[audit]
-level = "strict"                     # strict | warn | off
-rebuild = true                       # run `npm rebuild` after a clean audit
-auto_approve_in_ci = false           # skip prompts when $CI is set
-block = ["malware", "critical"]      # severities that halt the install
-prompt = ["high"]                    # severities that require y/N confirmation
-fix_on_install = true                # offer to apply safe fixes before install
-include_prerelease = false           # consider pre-release versions when fixing
+[resources]
+cpus = 4
 ```
 
-Generate one with `fend init`.
+A `.fend.toml` can come from anybody whose repository you clone. If it asks for
+hosts or presets, commands fail until you have looked at it and run
+`fend policy approve`. The approval is for exactly this content: fend stores the
+file's SHA-256, and you have to approve it again after any change.
+`--trust-project-policy` accepts it for one command.
 
-Use `mode = "off"` or `fend --network off <command>` for commands that should
-not reach the internet, such as tests or risky install-script rebuilds. The
-network mode is recorded in `fend log` for later review.
+`fend policy` prints the policy that results from all of this. The daemon checks
+the limits of the first two files once more, for every request.
 
-`[watch]` controls file-change detection for long-running dev servers. Today
-`auto` keeps macOS on native VirtioFS notifications and switches likely Linux
-dev commands to polling for compatibility with current VirtioFS host-to-guest
-watcher limits. You can override one command with `fend --watch polling npm run
-dev` or force native behavior with `fend --watch native npm run dev`. `mirror`
-is reserved for the planned Linux mode where host source files are copied into
-a disposable guest-local workspace for better HMR behavior.
+## Where files go
 
-Useful log filters:
+| `--storage` | The project in the VM | Limit |
+|---|---|---|
+| `direct-rw` (default) | Shared, so changes are immediate in both directions | None: the VM can fill your disk |
+| `staged` | Readable. Changes stay in the VM until you apply them | `--disk-mb`, 4096 by default |
+| `persistent-disk` | Not visible. `/workspace` is a disk that is kept between VMs | `--disk-mb`, fixed when it is created |
 
 ```bash
-fend log --network off
-fend log --network-events
-fend log --fs-risk high
-fend log --audit-decision blocked
-fend log --failed
+fend --storage staged node codemod.js
+fend diff                     # what did it change?
+fend apply                    # copy the changes to the project
 ```
 
-Use `fend log --json` to inspect structured filesystem and network evidence
-for a specific run.
+Staged changes are gone when their VM stops, so apply the ones you want to keep.
 
-### Terminal output
+In no mode can the VM change the `.git` and `.fend.toml` at the top of your
+project. If it creates one because there was none, `direct-rw` moves it to
+`~/.fend/quarantine`, and `fend apply` refuses to copy it: with a `.git` of its
+own making, the VM could otherwise run code on your computer the next time you use
+Git. Other files that your tools obey, such as `package.json` scripts, are
+[not protected](./SECURITY.md#what-fend-does-not-protect-against).
 
-Human output is intentionally compact: status labels, small tables, and hints
-for common failure modes. Guest command stdout/stderr is passed through
-unchanged so tools like `npm`, `node`, and test runners still behave normally.
-
-Useful environment controls:
+### Other directories
 
 ```bash
-NO_COLOR=1 fend npm test          # disable ANSI colors
-FEND_VERBOSE=1 fend npm run dev   # include daemon/debug status lines
-FEND_QUIET=1 fend npm test        # suppress non-warning host status
-FEND_FORCE_COLOR=1 fend log       # force color even when auto-detection says no
+fend --ro-share docs=/srv/docs ls /mnt/fend-ro/docs
 ```
 
----
+`--ro-share <tag>=<path>` shares another directory, read-only.
+
+## Ports
+
+`--forward-port 3000` makes port 3000 of the VM available on `localhost:3000`,
+and `--forward-port 3000:8080` on `localhost:8080`. `--forward-ports` forwards
+each port that something in the VM starts to listen on.
+
+## Any language
+
+By default, the VM has Ubuntu 24.04, with Node.js, npm and Bun. For anything else,
+bring your own root filesystem. This makes one from a container image, which does
+need Docker or Podman:
+
+```bash
+./scripts/oci-to-rootfs.sh python:3.13-slim python.img
+fend --rootfs python.img python3 --version
+```
+
+Fend never changes the image. Its guest agent (`fendd`) and kernel modules live
+in the initrd, so the image needs no fend-specific files (install `iproute2` for
+proxy networking and `e2fsprogs`/`mkfs.ext4` if using `--storage staged` or
+`persistent-disk`).
+
+## Audit
+
+`fend audit` looks up the packages in a lockfile at [OSV.dev](https://osv.dev/).
+It reads `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`
+and `bun.lock`:
+
+```bash
+fend audit                        # exits with 1 for "high" or worse
+fend audit --threshold critical
+fend audit --json
+```
+
+`fend npm install` does it on its own. It downloads the packages without running
+their scripts, checks what was installed, and only then lets the scripts run. If
+the check fails or cannot be completed, they do not run.
+
+This is for npm only. Fend refuses to install with pnpm, Yarn or Bun, globally, or
+to a `staged` or `persistent-disk` project unless you pass `--no-audit`. It does
+not audit other package managers such as pip or Cargo, nor what you install in
+`fend shell`. These run in the VM like any other command.
+
+## Claude Code
+
+```bash
+fend claude
+fend claude --preset npm -- --model opus
+```
+
+This runs Claude Code in a VM of its own, which can reach Anthropic's hosts and
+what else you allow. It is given `$CLAUDE_CODE_OAUTH_TOKEN` or
+`$ANTHROPIC_API_KEY`, or else your login from the macOS keychain. Code in that VM
+can read this token.
 
 ## How it works
 
-`fend <command>` wraps any shell command in a sandboxed VM. On macOS that's [Apple's Virtualization.framework](https://developer.apple.com/documentation/virtualization) running a stripped-down Linux with [VirtioFS](https://virtio-fs.gitlab.io/) for the project directory mount. The first invocation per project boots a VM (~1s); subsequent invocations reuse a warm VM (auto-paused after 5 minutes idle).
+`fend` asks `fend-daemon`, which it starts when needed, for a VM. The daemon runs
+it with QEMU/KVM on Linux, and on macOS with `fend-vz-helper`, a small Swift
+program around Virtualization.framework. `fendd` is the first process in the VM.
+It talks to the host over vsock and starts your commands as an unprivileged user.
 
-A small Rust binary (`fendd`) runs as PID 1 inside the VM, talks to the host over virtio-vsock, manages port forwarding, and supervises the user's command.
-
-The VM can read/write the project directory and, by default, reach the network.
-Per-command network access can be disabled with `--network off`. It cannot see
-`~/.ssh`, `~/.aws`, `~/Library`, `~/.gnupg`, `.env` files outside the project,
-or any other path on the host.
-
-For deep architecture detail — VM lifecycle, scenarios, file-watching/HMR strategy, VirtioFS performance, system diagrams — see [`ARCHITECTURE.md`](./ARCHITECTURE.md).
-
----
+The host side and `fendd` are written in Rust, with three direct dependencies
+from crates.io: `serde`, `serde_json` and `libc`. The Swift helper has none. Other
+programs can use the daemon as well, over a Unix socket.
+[ARCHITECTURE.md](./ARCHITECTURE.md) has the details.
 
 ## Build from source
 
-You'll need Xcode 15+ (Swift 5.9+), Rust, and Docker.
+On macOS you need Xcode 15 or newer and Rust, on Linux only Rust:
 
 ```bash
-# Swift CLI + daemon (ad-hoc signed for local dev)
-FEND_AD_HOC=1 ./scripts/build-binary.sh
-swift/.build/release/fend --help
-
-# Rust guest agent (cross-compiled to aarch64-musl, baked into the rootfs)
-cd fendd && cargo build --release --target aarch64-unknown-linux-musl
-
-# Run tests
-swift test --package-path swift
-cargo test --manifest-path fendd/Cargo.toml
+FEND_AD_HOC=1 ./scripts/build-binary.sh       # macOS
+cargo build -p fend-cli -p fend-daemon        # Linux
 ```
 
-On macOS, the first `fend <anything>` call runs `swift/scripts/prepare-runtime.sh`
-and prepares `~/.fend/runtime/`. On Linux x86_64, the Rust binary now owns
-that flow: `fend setup` prepares `~/.fend/runtime/linux-x86_64`, and normal
-`fend <command>` runs bootstrap it automatically when needed.
+Such a build does not download a runtime, because its checksums are only known for
+releases. [CONTRIBUTING.md](./CONTRIBUTING.md) explains how to build one, which
+does take Docker, and how to run the tests.
 
-### Packaging for npm
+## More
 
-`scripts/build-binary.sh` stages the macOS Apple Silicon binary into
-`packages/cli-darwin-arm64/bin/`, signing with Developer ID + hardened runtime
-+ RFC 3161 timestamp + Apple notarization by default. Set `FEND_AD_HOC=1` for
-local dev (no Developer ID needed) or `FEND_SKIP_NOTARIZE=1` to skip the
-Apple submission round-trip while iterating.
-
-`scripts/build-linux-binary.sh` stages the Linux x64 host `fend` binary plus
-the packaged `fendd` guest agent into `packages/cli-linux-x64/`. The JS wrapper
-at `bin/fend.js` resolves the right platform package via npm's
-`optionalDependencies`, falling back to monorepo artifacts during local
-development.
-
-For local release verification:
-
-- `./scripts/pack-npm.sh --platform darwin-arm64` builds/stages binaries and
-  emits the root + platform `.tgz` packages.
-- `./scripts/publish-npm.sh --platform darwin-arm64 --dry-run` checks the
-  publish order and package contents without touching the registry.
-
-The tag-triggered `.github/workflows/release.yml` runs the same flow in CI
-with npm Sigstore provenance attached (`docs/RELEASING.md` documents the
-required GitHub secrets and the full release procedure).
-
----
-
-## Roadmap
-
-- Fend is focused on a solid macOS Apple Silicon alpha first: npm
-  distribution, Developer ID signing, notarization, and real-project soak.
-- macOS Intel is the next platform candidate after the Apple Silicon alpha is
-  stable.
-- Linux host work is active in Rust under `linux/`, but the release path is
-  still macOS-first today.
-- Windows and AI-assisted review remain future work.
-
-See [docs/ROADMAP.md](./docs/ROADMAP.md) for the roadmap summary and
-[docs/linux-backend.md](./docs/linux-backend.md) for the detailed Linux plan.
-
-Issues, bug reports, and PRs welcome.
-
----
-
-## Security
-
-Fend is a security tool, so the repo treats supply-chain and disclosure hygiene
-as part of the product. Signed commits, branch protection, and private
-vulnerability disclosure are part of the expected release process. See
-[SECURITY.md](./SECURITY.md) for the reporting policy and response expectations.
-
-## Contributing
-
-If you want to contribute, start with [CONTRIBUTING.md](./CONTRIBUTING.md) for
-build/test expectations and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) for the
-community ground rules. Small, focused PRs with tests and relevant docs updates
-are the easiest to review.
-
----
+- [Roadmap](./docs/ROADMAP.md)
+- [Security policy and threat model](./SECURITY.md). Please report
+  vulnerabilities privately.
+- [Contributing](./CONTRIBUTING.md) and [code of conduct](./CODE_OF_CONDUCT.md)
+- [Release process](./docs/RELEASING.md)
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
-
----
+MIT. See [LICENSE](./LICENSE).
 
 ## Acknowledgements
 
-Standing on the shoulders of:
-
-- [Apple Virtualization.framework](https://developer.apple.com/documentation/virtualization) — the macOS hypervisor that makes sub-second VM boot tractable
-- [Apple Containerization](https://github.com/apple/containerization) — validates the VM-per-workload approach
-- [VirtioFS](https://virtio-fs.gitlab.io/) — near-native shared filesystem performance
-- [OSV.dev](https://osv.dev/) — open vulnerability database powering `fend audit`
-- [OrbStack](https://orbstack.dev/) — proof that VMs on Mac can feel native
-- [swift-argument-parser](https://github.com/apple/swift-argument-parser)
+- [Virtualization.framework](https://developer.apple.com/documentation/virtualization),
+  [QEMU](https://www.qemu.org/) and KVM run the VMs
+- [virtiofs](https://virtio-fs.gitlab.io/) shares the files
+- [OSV.dev](https://osv.dev/) is the database behind `fend audit`
+- [Apple Containerization](https://github.com/apple/containerization) and
+  [OrbStack](https://orbstack.dev/) showed that a VM per workload is practical

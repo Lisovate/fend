@@ -8,15 +8,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::supervisor::{ProcessIo, RunningVm, StdChild, Supervisor, SupervisorOptions};
-use super::{LaunchError, LaunchRequest, RuntimeArtifacts, Share};
+use super::{require_readable_file, LaunchError, LaunchRequest, Share};
 use crate::auth;
 use crate::policy::NetworkMode;
 use crate::tools::{
-    qemu_binary_name, resolve_passt, resolve_qemu, resolve_virtiofsd, ResolvedVirtiofsd,
+    qemu_binary_name, resolve_passt, resolve_qemu, resolve_systemd_scope, resolve_virtiofsd,
+    ResolvedVirtiofsd,
 };
 
-const KERNEL_CMDLINE_PREFIX: &str =
-    "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet";
+/// Without `init=`: the runtime's initrd mounts the root filesystem, whose disk
+/// it finds by its serial, and starts the guest agent that it contains.
+const KERNEL_CMDLINE_PREFIX: &str = "console=ttyS0 root=/dev/vda rootwait rw quiet";
 
 /// Host programs that run a VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +76,7 @@ impl SharePlan {
     }
 
     fn qemu_args(&self) -> [String; 4] {
-        let name = self.share.name;
+        let name = &self.share.name;
         [
             "-chardev".to_string(),
             format!("socket,id=char-{name},path={}", option_path(&self.socket)),
@@ -98,9 +100,11 @@ pub struct LaunchPlan {
 
 /// Keep QEMU's output, including the guest console, in the VM's log directory.
 /// The size of the file is limited, as the guest decides how much it prints.
+/// Where systemd can do it, each process gets a scope of its own.
 pub fn default_options(request: &LaunchRequest) -> SupervisorOptions {
     SupervisorOptions {
         qemu_io: ProcessIo::Log(request.log_dir().join("qemu.log")),
+        systemd_run: resolve_systemd_scope(),
         ..SupervisorOptions::default()
     }
 }
@@ -110,8 +114,24 @@ pub fn launch(
     options: SupervisorOptions,
 ) -> Result<RunningVm<StdChild>, LaunchError> {
     let plan = build_launch_plan(request, HostTools::resolve(request.network)?)?;
-    RuntimeArtifacts::from_runtime_dir(&request.runtime_dir).require()?;
+    request.require_files()?;
+    require_boot_files(request)?;
     Ok(Supervisor::new(options).launch_plan(&plan)?)
+}
+
+/// Fail with a clear message where QEMU would exit right after its start. The
+/// initrd is not optional, as only it can start the guest agent.
+fn require_boot_files(request: &LaunchRequest) -> Result<(), LaunchError> {
+    let artifacts = request.artifacts();
+    for (name, path) in [("kernel", artifacts.kernel), ("initrd", artifacts.initrd)] {
+        require_readable_file(&path).map_err(|problem| {
+            LaunchError::MissingRequirement(format!(
+                "VM {name} {}: {problem}; run `fend setup`",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Decide on everything that is started for `request`, without starting it.
@@ -122,7 +142,7 @@ pub fn build_launch_plan(
     request.validate()?;
     let guest_cid = guest_cid(request)?;
     let kernel_cmdline = request.kernel_cmdline(KERNEL_CMDLINE_PREFIX)?;
-    let artifacts = RuntimeArtifacts::from_runtime_dir(&request.runtime_dir);
+    let artifacts = request.artifacts();
     let auth_image = auth::image_path(&request.run_dir);
     let log_dir = request.log_dir();
 
@@ -130,7 +150,7 @@ pub fn build_launch_plan(
         .shares()
         .into_iter()
         .map(|share| SharePlan {
-            socket: request.run_dir.join(format!("{}.sock", share.name)),
+            socket: request.run_dir.join(socket_name(&share)),
             log: log_dir.join(format!("virtiofsd-{}.log", share.name)),
             virtiofsd: tools.virtiofsd.clone(),
             share,
@@ -144,6 +164,10 @@ pub fn build_launch_plan(
     }
 
     let mut args = vec![
+        // The VM gets exactly what is listed here, whatever QEMU's defaults and
+        // the user's QEMU configuration are.
+        "-nodefaults".to_string(),
+        "-no-user-config".to_string(),
         "-machine".to_string(),
         "q35,accel=kvm".to_string(),
         "-cpu".to_string(),
@@ -165,21 +189,22 @@ pub fn build_launch_plan(
         artifacts.initrd.display().to_string(),
         "-append".to_string(),
         kernel_cmdline,
-        "-drive".to_string(),
-        format!(
-            "file={},if=virtio,format=raw,cache=writeback",
-            option_path(&artifacts.rootfs)
-        ),
-        "-snapshot".to_string(),
-        // Must follow the root filesystem, which has to stay /dev/vda.
-        "-drive".to_string(),
-        format!(
-            "file={},if=virtio,format=raw,readonly=on",
-            option_path(&auth_image)
-        ),
+    ];
+    // Has to come first, to be /dev/vda. QEMU keeps the changes to a snapshot in
+    // a temporary file, which the supervisor puts in the run directory.
+    args.extend(disk_args(
+        "fend-root",
+        &artifacts.rootfs,
+        "cache=writeback,snapshot=on",
+    ));
+    args.extend(disk_args("fend-auth", &auth_image, "readonly=on"));
+    if let Some(data) = &request.data_disk_path {
+        args.extend(disk_args("fend-data", data, "cache=writeback"));
+    }
+    args.extend([
         "-device".to_string(),
         format!("vhost-vsock-pci,id=fend-vsock,guest-cid={guest_cid}"),
-    ];
+    ]);
     args.extend(shares.iter().flat_map(SharePlan::qemu_args));
     args.extend(
         network_args(request.network)
@@ -197,6 +222,26 @@ pub fn build_launch_plan(
         log_dir,
         auth_image,
     })
+}
+
+/// The user picks the tags of extra shares, so these must not be mistaken for
+/// another socket in the run directory.
+fn socket_name(share: &Share) -> String {
+    let prefix = if share.is_extra { "share-" } else { "" };
+    format!("{prefix}{}.sock", share.name)
+}
+
+/// A raw disk that the guest finds by its serial number.
+fn disk_args(serial: &str, image: &Path, options: &str) -> [String; 4] {
+    [
+        "-drive".to_string(),
+        format!(
+            "file={},if=none,id={serial},format=raw,{options}",
+            option_path(image)
+        ),
+        "-device".to_string(),
+        format!("virtio-blk-pci,drive={serial},serial={serial}"),
+    ]
 }
 
 /// The only place that decides whether the VM gets a network card.
@@ -235,9 +280,11 @@ fn option_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{bridge, sample_request};
+    use super::super::tests::{bridge, extra_share, sample_request};
     use super::*;
+    use crate::storage::StorageMode;
     use crate::tools::VirtiofsdMode;
+    use std::fs;
 
     fn tools() -> HostTools {
         HostTools {
@@ -286,6 +333,8 @@ mod tests {
         assert_eq!(
             plan.qemu_args,
             [
+                "-nodefaults",
+                "-no-user-config",
                 "-machine",
                 "q35,accel=kvm",
                 "-cpu",
@@ -303,13 +352,17 @@ mod tests {
                 "-initrd",
                 "/fend/runtime/initrd",
                 "-append",
-                "console=ttyS0 root=/dev/vda rootwait rw init=/usr/local/bin/fendd quiet \
-                 fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZQ== fend.auth=1",
+                "console=ttyS0 root=/dev/vda rootwait rw quiet \
+                 fend.epoch=12345 fend.cwd=L3dvcmtzcGFjZQ== fend.auth=1 fend.storage=direct-rw",
                 "-drive",
-                "file=/fend/runtime/rootfs.img,if=virtio,format=raw,cache=writeback",
-                "-snapshot",
+                "file=/fend/runtime/rootfs.img,if=none,id=fend-root,format=raw,\
+                 cache=writeback,snapshot=on",
+                "-device",
+                "virtio-blk-pci,drive=fend-root,serial=fend-root",
                 "-drive",
-                "file=/fend/run/auth.img,if=virtio,format=raw,readonly=on",
+                "file=/fend/run/auth.img,if=none,id=fend-auth,format=raw,readonly=on",
+                "-device",
+                "virtio-blk-pci,drive=fend-auth,serial=fend-auth",
                 "-device",
                 "vhost-vsock-pci,id=fend-vsock,guest-cid=42",
                 "-chardev",
@@ -334,6 +387,39 @@ mod tests {
                 "-no-reboot"
             ]
         );
+    }
+
+    #[test]
+    fn custom_root_filesystems_boot_with_the_initrd_of_the_runtime() {
+        let plan = plan(|r| r.rootfs_path = Some("/images/alpine.ext4".into())).unwrap();
+        assert!(has_pair(&plan, "-kernel", "/fend/runtime/vmlinuz"));
+        assert!(has_pair(&plan, "-initrd", "/fend/runtime/initrd"));
+        // Nothing in the image is needed to boot it.
+        assert!(!plan.qemu_args.iter().any(|arg| arg.contains("init=")));
+    }
+
+    #[test]
+    fn kernel_and_initrd_must_be_readable_files() {
+        let dir = PathBuf::from(format!("/tmp/fend-qemu-boot-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut request = sample_request(&dir);
+        request.runtime_dir = dir.clone();
+        let error = |expected: &str| {
+            let error = require_boot_files(&request).unwrap_err();
+            assert!(matches!(error, LaunchError::MissingRequirement(_)));
+            assert!(error.to_string().contains(expected), "{error}");
+        };
+
+        fs::create_dir_all(&dir).unwrap();
+        error("VM kernel");
+        fs::write(dir.join("vmlinuz"), "x").unwrap();
+        error("VM initrd");
+        fs::create_dir(dir.join("initrd")).unwrap();
+        error("not a regular file");
+        fs::remove_dir(dir.join("initrd")).unwrap();
+        fs::write(dir.join("initrd"), "x").unwrap();
+        require_boot_files(&request).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -382,11 +468,75 @@ mod tests {
             .position(|arg| arg == "-append")
             .unwrap();
         assert!(plan.qemu_args[append + 1]
-            .ends_with(" fend.auth=1 fend.egress_port=1028 fend.bridges=5432:2000,6379:2001"));
+            .ends_with(" fend.egress_port=1028 fend.bridges=5432:2000,6379:2001"));
     }
 
     #[test]
-    fn only_the_tools_share_is_readonly() {
+    fn only_the_root_filesystem_is_a_snapshot() {
+        let plan = plan(|r| {
+            r.storage_mode = StorageMode::PersistentDisk;
+            r.data_disk_path = Some("/fend/run/data.img".into());
+            r.rootfs_path = Some("/images/my,root.img".into());
+        })
+        .unwrap();
+
+        let disks: Vec<_> = plan
+            .qemu_args
+            .iter()
+            .filter(|arg| arg.starts_with("file=") || arg.starts_with("virtio-blk"))
+            .collect();
+        assert_eq!(
+            disks,
+            [
+                "file=/images/my,,root.img,if=none,id=fend-root,format=raw,\
+                 cache=writeback,snapshot=on",
+                "virtio-blk-pci,drive=fend-root,serial=fend-root",
+                "file=/fend/run/auth.img,if=none,id=fend-auth,format=raw,readonly=on",
+                "virtio-blk-pci,drive=fend-auth,serial=fend-auth",
+                "file=/fend/run/data.img,if=none,id=fend-data,format=raw,cache=writeback",
+                "virtio-blk-pci,drive=fend-data,serial=fend-data",
+            ]
+        );
+        assert!(!plan.qemu_args.contains(&"-snapshot".to_string()));
+        assert!(!plan
+            .qemu_args
+            .iter()
+            .any(|arg| arg.contains("workspace") && !arg.contains("fend.cwd")));
+    }
+
+    #[test]
+    fn extra_shares_are_readonly_and_have_their_own_sockets() {
+        // The proxy's socket is named "egress-bridge.sock".
+        let plan = plan(|r| r.extra_shares = vec![extra_share("egress-bridge", "/docs")]).unwrap();
+        let share = plan.shares.last().unwrap();
+        assert_eq!(
+            share.socket,
+            Path::new("/fend/run/share-egress-bridge.sock")
+        );
+        let (_, args) = share.virtiofsd_command().unwrap();
+        assert!(args.contains(&"--readonly".to_string()));
+        assert!(args.contains(&"/docs".to_string()));
+        assert!(has_pair(
+            &plan,
+            "-device",
+            "vhost-user-fs-pci,chardev=char-egress-bridge,tag=egress-bridge"
+        ));
+    }
+
+    #[test]
+    fn staged_workspaces_are_readonly() {
+        let plan = plan(|r| {
+            r.storage_mode = StorageMode::Staged;
+            r.data_disk_path = Some("/fend/run/data.img".into());
+        })
+        .unwrap();
+        assert_eq!(plan.shares[0].share.name, "workspace");
+        let (_, args) = plan.shares[0].virtiofsd_command().unwrap();
+        assert!(args.contains(&"--readonly".to_string()));
+    }
+
+    #[test]
+    fn only_the_tools_share_is_readonly_by_default() {
         for share in plan(|_| {}).unwrap().shares {
             let (_, args) = share.virtiofsd_command().unwrap();
             assert_eq!(
@@ -421,7 +571,8 @@ mod tests {
         assert!(has_pair(
             &plan,
             "-drive",
-            "file=/a,,readonly=on/rootfs.img,if=virtio,format=raw,cache=writeback"
+            "file=/a,,readonly=on/rootfs.img,if=none,id=fend-root,format=raw,\
+             cache=writeback,snapshot=on"
         ));
         assert!(has_pair(
             &plan,

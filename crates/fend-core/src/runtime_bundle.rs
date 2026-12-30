@@ -1,8 +1,10 @@
-//! Installs the prebuilt macOS guest runtime published with each release.
+//! Installs the prebuilt guest runtime published with each release.
 //!
-//! The bundle's SHA256 is built into this binary. Its contents are checked
-//! nevertheless: before extraction, so that nothing can be written outside a
-//! private staging directory, and again before they replace the runtime.
+//! There is one bundle for each [`RuntimeTarget`]. A binary only knows the one
+//! for its own platform: the SHA256 of the bundle and of the `manifest.json` in
+//! it are built in. The contents are checked nevertheless: before extraction,
+//! so that nothing can be written outside a private staging directory, and
+//! again before they replace the runtime.
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsString};
@@ -19,7 +21,29 @@ use serde::Deserialize;
 
 use crate::download::{download_verified, verify_sha256};
 use crate::private_dir::ensure_private_dir;
-use crate::runtime_manifest;
+use crate::sha256::sha256_hex;
+
+// What this binary downloads. The manifests of other platforms are not even
+// compiled.
+#[cfg(target_os = "macos")]
+#[path = "runtime_bundle/darwin_arm64.rs"]
+mod pinned;
+#[cfg(not(target_os = "macos"))]
+#[path = "runtime_bundle/linux_x86_64.rs"]
+mod pinned;
+
+// A release build that wrote the manifest of another platform must fail.
+const _: () = assert!(
+    matches!(pinned::TARGET, RuntimeTarget::DarwinArm64) == cfg!(target_os = "macos"),
+    "the runtime manifest is for another platform"
+);
+
+pub use pinned::RUNTIME_VERSION;
+
+/// Increased whenever older runtimes stop working with this fend.
+/// 2: fendd authenticates its connections.
+/// 3: the initrd contains fendd and starts it in any root filesystem.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Names a directory with a runtime to use instead of the installed one.
 pub const RUNTIME_DIR_ENV: &str = "FEND_RUNTIME_DIR";
@@ -33,8 +57,41 @@ const MANIFEST_FILE: &str = "manifest.json";
 /// macOS users may have either.
 const TAR: &str = "/usr/bin/tar";
 
+/// A platform that prebuilt runtimes are published for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeTarget {
+    DarwinArm64,
+    LinuxX86_64,
+}
+
+impl RuntimeTarget {
+    /// The platform of this binary.
+    pub const HOST: Self = pinned::TARGET;
+
+    /// As in the names of bundles and in their `manifest.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DarwinArm64 => "darwin-arm64",
+            Self::LinuxX86_64 => "linux-x86_64",
+        }
+    }
+
+    /// Builds a runtime for development, which has no published one.
+    fn build_script(self) -> &'static str {
+        match self {
+            Self::DarwinArm64 => "scripts/prepare-macos-runtime.sh",
+            Self::LinuxX86_64 => "scripts/prepare-linux-runtime.sh",
+        }
+    }
+}
+
+/// True if no published runtime matches this binary.
+pub fn is_dev_build() -> bool {
+    RUNTIME_VERSION == "dev" || pinned::BUNDLE_SHA256.is_empty()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MacosBootstrapOptions {
+pub struct RuntimeBundleOptions {
     /// Where the runtime is installed. An installation replaces the whole
     /// directory, and makes its parent directory private to the user.
     pub runtime_dir: PathBuf,
@@ -44,7 +101,7 @@ pub struct MacosBootstrapOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MacosBootstrapReport {
+pub struct RuntimeBundleReport {
     /// The runtime to boot: the installed one or that of `FEND_RUNTIME_DIR`.
     pub runtime_dir: PathBuf,
     /// Whether this call installed it.
@@ -54,23 +111,28 @@ pub struct MacosBootstrapReport {
 /// The runtime to install: `current`, except in tests.
 #[derive(Clone)]
 struct RuntimeSpec {
+    target: RuntimeTarget,
     version: String,
     schema_version: u32,
     bundle_name: String,
     bundle_sha256: String,
     bundle_url: String,
+    /// Not checked in development builds, whose runtimes are built locally.
+    manifest_sha256: String,
     is_dev_build: bool,
 }
 
 impl RuntimeSpec {
     fn current() -> Self {
         Self {
-            version: runtime_manifest::RUNTIME_VERSION.to_string(),
-            schema_version: runtime_manifest::SCHEMA_VERSION,
-            bundle_name: runtime_manifest::BUNDLE_NAME.to_string(),
-            bundle_sha256: runtime_manifest::BUNDLE_SHA256.to_string(),
-            bundle_url: runtime_manifest::BUNDLE_URL.to_string(),
-            is_dev_build: runtime_manifest::is_dev_build(),
+            target: RuntimeTarget::HOST,
+            version: RUNTIME_VERSION.to_string(),
+            schema_version: SCHEMA_VERSION,
+            bundle_name: pinned::BUNDLE_NAME.to_string(),
+            bundle_sha256: pinned::BUNDLE_SHA256.to_string(),
+            bundle_url: pinned::BUNDLE_URL.to_string(),
+            manifest_sha256: pinned::MANIFEST_SHA256.to_string(),
+            is_dev_build: is_dev_build(),
         }
     }
 }
@@ -80,6 +142,7 @@ impl RuntimeSpec {
 struct BundleManifest {
     schema_version: u32,
     runtime_version: String,
+    target: String,
     #[serde(default)]
     files: HashMap<String, BundleFile>,
 }
@@ -90,10 +153,8 @@ struct BundleFile {
 }
 
 /// Make sure there is a runtime this binary can boot, downloading it if needed.
-pub fn ensure_macos_runtime(
-    options: &MacosBootstrapOptions,
-) -> Result<MacosBootstrapReport, String> {
-    ensure_runtime(
+pub fn ensure_runtime(options: &RuntimeBundleOptions) -> Result<RuntimeBundleReport, String> {
+    install(
         options,
         std::env::var_os(RUNTIME_DIR_ENV),
         &RuntimeSpec::current(),
@@ -102,14 +163,14 @@ pub fn ensure_macos_runtime(
 }
 
 /// `download` has the contract of [`download_verified`].
-fn ensure_runtime(
-    options: &MacosBootstrapOptions,
+fn install(
+    options: &RuntimeBundleOptions,
     override_dir: Option<OsString>,
     spec: &RuntimeSpec,
     download: impl FnOnce(&str, &Path, &str) -> Result<(), String>,
-) -> Result<MacosBootstrapReport, String> {
+) -> Result<RuntimeBundleReport, String> {
     if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
-        return Ok(MacosBootstrapReport {
+        return Ok(RuntimeBundleReport {
             runtime_dir: check_override(PathBuf::from(dir))?,
             bootstrapped: false,
         });
@@ -127,7 +188,7 @@ fn ensure_runtime(
             "runtime directory must be an absolute path ending in a name, got {runtime_dir:?}"
         ));
     };
-    let report = |bootstrapped| MacosBootstrapReport {
+    let report = |bootstrapped| RuntimeBundleReport {
         runtime_dir: runtime_dir.clone(),
         bootstrapped,
     };
@@ -140,9 +201,10 @@ fn ensure_runtime(
         let problem = installed.err().unwrap_or_else(|| "forced".to_string());
         return Err(format!(
             "this is a development build of fend, which has no published runtime to install in {} \
-             ({problem}). Set {RUNTIME_DIR_ENV} to the absolute path of a directory containing {}, \
-             or use a release build of fend",
+             ({problem}). Build one with {}, set {RUNTIME_DIR_ENV} to the absolute path of a \
+             directory containing {}, or use a release build of fend",
             runtime_dir.display(),
+            spec.target.build_script(),
             REQUIRED_ARTIFACTS.join(", "),
         ));
     }
@@ -174,7 +236,7 @@ fn ensure_runtime(
     status(options, "extracting the runtime");
     extract(TAR, &bundle, &contents)
         .and_then(|()| check_contents(&contents, spec))
-        .map_err(|error| format!("invalid runtime bundle: {error}"))?;
+        .map_err(|error| format!("cannot use the runtime bundle: {error}"))?;
 
     status(
         options,
@@ -207,8 +269,9 @@ fn check_override(dir: PathBuf) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Fail with the reason why the runtime in `dir` can't be used. Doesn't hash
-/// the files, which would delay every start.
+/// Fail with the reason why the runtime in `dir` can't be used. Its manifest
+/// has to be the pinned one, which was only installed together with the files
+/// it lists. Doesn't hash these again, which would delay every start.
 fn check_installed(dir: &Path, spec: &RuntimeSpec) -> Result<(), String> {
     read_manifest(dir, spec)?;
     REQUIRED_ARTIFACTS
@@ -216,7 +279,7 @@ fn check_installed(dir: &Path, spec: &RuntimeSpec) -> Result<(), String> {
         .try_for_each(|name| check_regular_file(dir, name))
 }
 
-/// Read `manifest.json` in `dir`, which must be for the runtime in `spec`.
+/// Read `manifest.json` in `dir`, which must be the one for `spec`.
 fn read_manifest(dir: &Path, spec: &RuntimeSpec) -> Result<BundleManifest, String> {
     check_regular_file(dir, MANIFEST_FILE)?;
     let json =
@@ -235,6 +298,22 @@ fn read_manifest(dir: &Path, spec: &RuntimeSpec) -> Result<BundleManifest, Strin
             "runtime version is {:?}, expected {:?}",
             manifest.runtime_version, spec.version
         ));
+    }
+    if manifest.target != spec.target.name() {
+        return Err(format!(
+            "runtime is for {:?}, expected {:?}",
+            manifest.target,
+            spec.target.name()
+        ));
+    }
+    if !spec.is_dev_build {
+        let actual = sha256_hex(&json);
+        if actual != spec.manifest_sha256 {
+            return Err(format!(
+                "{MANIFEST_FILE}: SHA256 mismatch (expected {}, got {actual})",
+                spec.manifest_sha256
+            ));
+        }
     }
     Ok(manifest)
 }
@@ -519,10 +598,14 @@ fn run_tar(tar: &str, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|error| format!("failed to start {tar}: {error}"))?;
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("xz: Cannot exec") {
+            return Err("xz is not installed, which tar needs to extract the runtime".to_string());
+        }
         return Err(format!(
             "{tar} failed ({}): {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            stderr.trim()
         ));
     }
     String::from_utf8(output.stdout).map_err(|_| "file names are not valid UTF-8".to_string())
@@ -533,7 +616,7 @@ fn path_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("{} is not valid UTF-8", path.display()))
 }
 
-fn status(options: &MacosBootstrapOptions, message: &str) {
+fn status(options: &RuntimeBundleOptions, message: &str) {
     if options.verbose {
         eprintln!("fend: {message}");
     }
@@ -542,7 +625,6 @@ fn status(options: &MacosBootstrapOptions, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sha256::sha256_hex;
     use std::cell::Cell;
     use std::os::unix::fs::symlink;
     use std::sync::mpsc;
@@ -592,7 +674,7 @@ mod tests {
         serde_json::json!({
             "schema_version": schema,
             "runtime_version": version,
-            "target": "darwin-arm64",
+            "target": RuntimeTarget::HOST.name(),
             "files": files,
         })
         .to_string()
@@ -656,7 +738,7 @@ mod tests {
 
     struct Fixture {
         root: PathBuf,
-        options: MacosBootstrapOptions,
+        options: RuntimeBundleOptions,
         spec: RuntimeSpec,
         bundle: PathBuf,
     }
@@ -664,23 +746,25 @@ mod tests {
     impl Fixture {
         fn new(name: &str) -> Self {
             let root = PathBuf::from(format!(
-                "/tmp/fend-core-macos-bootstrap-{name}-{}",
+                "/tmp/fend-core-runtime-bundle-{name}-{}",
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
             Self {
-                options: MacosBootstrapOptions {
+                options: RuntimeBundleOptions {
                     runtime_dir: root.join("home/runtime"),
                     force: false,
                     verbose: false,
                 },
                 spec: RuntimeSpec {
+                    target: RuntimeTarget::HOST,
                     version: "1.2.3".to_string(),
                     schema_version: 2,
                     bundle_name: "bundle.tar.xz".to_string(),
                     bundle_sha256: "0".repeat(64),
                     bundle_url: "https://example.invalid/bundle.tar.xz".to_string(),
+                    manifest_sha256: sha256_hex(manifest_json("1.2.3", 2).as_bytes()),
                     is_dev_build: false,
                 },
                 bundle: root.join("published"),
@@ -720,8 +804,8 @@ mod tests {
             Ok(())
         }
 
-        fn ensure(&self) -> Result<MacosBootstrapReport, String> {
-            ensure_runtime(&self.options, None, &self.spec, |url, path, sha256| {
+        fn ensure(&self) -> Result<RuntimeBundleReport, String> {
+            install(&self.options, None, &self.spec, |url, path, sha256| {
                 self.download(url, path, sha256)
             })
         }
@@ -729,8 +813,8 @@ mod tests {
         fn ensure_offline(
             &self,
             override_dir: Option<&str>,
-        ) -> Result<MacosBootstrapReport, String> {
-            ensure_runtime(
+        ) -> Result<RuntimeBundleReport, String> {
+            install(
                 &self.options,
                 override_dir.map(OsString::from),
                 &self.spec,
@@ -868,6 +952,7 @@ mod tests {
         assert!(fixture.ensure().is_err());
 
         fixture.spec.version = "1.2.2".to_string();
+        fixture.spec.manifest_sha256 = sha256_hex(manifest_json("1.2.2", 2).as_bytes());
         assert!(!fixture.ensure_offline(None).unwrap().bootstrapped);
         assert!(fixture.leftovers().is_empty());
     }
@@ -914,8 +999,64 @@ mod tests {
         let mut entries = valid_entries();
         entries[3].content = "{}".to_string();
         fixture.assert_rejected(&entries, "manifest.json: missing field");
-        entries[3].content = r#"{"schema_version": 2, "runtime_version": "1.2.3"}"#.to_string();
+
+        let target = RuntimeTarget::HOST.name();
+        entries[3].content =
+            format!(r#"{{"schema_version": 2, "runtime_version": "1.2.3", "target": "{target}"}}"#);
+        fixture.assert_rejected(&entries, "manifest.json: SHA256 mismatch");
+        fixture.spec.manifest_sha256 = sha256_hex(entries[3].content.as_bytes());
         fixture.assert_rejected(&entries, "manifest.json has no entry for");
+    }
+
+    #[test]
+    fn bundle_for_another_platform_is_rejected() {
+        let mut fixture = Fixture::new("platform");
+        let other = match RuntimeTarget::HOST {
+            RuntimeTarget::DarwinArm64 => RuntimeTarget::LinuxX86_64,
+            RuntimeTarget::LinuxX86_64 => RuntimeTarget::DarwinArm64,
+        };
+        let mut entries = valid_entries();
+        entries[3].content = entries[3]
+            .content
+            .replace(RuntimeTarget::HOST.name(), other.name());
+        // Even with a matching hash.
+        fixture.spec.manifest_sha256 = sha256_hex(entries[3].content.as_bytes());
+        fixture.assert_rejected(&entries, &format!("runtime is for {:?}", other.name()));
+    }
+
+    #[test]
+    fn installed_runtime_must_have_the_pinned_manifest() {
+        let mut fixture = Fixture::new("pinned");
+        fixture.publish(&make_tar(&valid_entries()));
+        fixture.install_by_hand("1.2.3", 2);
+        assert!(!fixture.ensure_offline(None).unwrap().bootstrapped);
+
+        // The same version, but not the published build of it.
+        let manifest = fixture.options.runtime_dir.join(MANIFEST_FILE);
+        let changed = manifest_json("1.2.3", 2) + "\n";
+        fs::write(&manifest, changed).unwrap();
+        assert!(fixture.ensure().unwrap().bootstrapped);
+        assert_eq!(
+            fs::read_to_string(&manifest).unwrap(),
+            manifest_json("1.2.3", 2)
+        );
+    }
+
+    #[test]
+    fn this_binary_only_knows_the_runtime_for_its_platform() {
+        let spec = RuntimeSpec::current();
+        let expected = if cfg!(target_os = "macos") {
+            "darwin-arm64"
+        } else {
+            "linux-x86_64"
+        };
+        assert_eq!(spec.target.name(), expected);
+        if !spec.is_dev_build {
+            let name = format!("fend-runtime-{expected}-v{}.tar.xz", spec.version);
+            assert_eq!(spec.bundle_name, name);
+            assert!(spec.bundle_url.starts_with("https://"));
+            assert!(spec.bundle_url.ends_with(&format!("/{name}")));
+        }
     }
 
     #[test]
@@ -1019,8 +1160,8 @@ mod tests {
         let mut fixture = Fixture::new("download");
         for url in ["http://example.invalid/b", "file:///tmp/b", ""] {
             fixture.spec.bundle_url = url.to_string();
-            let error = ensure_runtime(&fixture.options, None, &fixture.spec, download_verified)
-                .unwrap_err();
+            let error =
+                install(&fixture.options, None, &fixture.spec, download_verified).unwrap_err();
             assert!(error.contains("only HTTPS"), "{error}");
         }
 
@@ -1037,14 +1178,15 @@ mod tests {
         let mut fixture = Fixture::new("dev");
         fixture.spec = RuntimeSpec::current();
         assert!(fixture.spec.is_dev_build);
-        assert_eq!(fixture.spec.schema_version, 2);
 
         let error = fixture.ensure_offline(None).unwrap_err();
         assert!(error.contains("development build"), "{error}");
-        assert!(error.contains("Set FEND_RUNTIME_DIR"), "{error}");
+        assert!(error.contains("set FEND_RUNTIME_DIR"), "{error}");
         assert!(!fixture.root.join("home").exists());
 
-        fixture.install_by_hand("dev", 2);
+        assert!(error.contains(RuntimeTarget::HOST.build_script()));
+
+        fixture.install_by_hand("dev", SCHEMA_VERSION);
         assert!(!fixture.ensure_offline(None).unwrap().bootstrapped);
     }
 
@@ -1145,7 +1287,7 @@ mod tests {
 
         thread::scope(|scope| {
             let first = scope.spawn(move || {
-                ensure_runtime(&fixture.options, None, &fixture.spec, |url, path, sha| {
+                install(&fixture.options, None, &fixture.spec, |url, path, sha| {
                     started.send(()).unwrap();
                     may_finish.recv_timeout(Duration::from_secs(10)).unwrap();
                     fixture.download(url, path, sha)

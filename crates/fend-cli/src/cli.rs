@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use fend_audit::Severity;
 use fend_core::policy::{HostRule, NetworkMode};
+use fend_core::storage::{ExtraShare, StorageMode, MAX_DISK_MIB};
 
 use crate::env_file::redact_args;
 
@@ -42,6 +43,8 @@ pub enum Command {
     Status {
         json: bool,
     },
+    Diff(StagedOptions),
+    Apply(StagedOptions),
     Stop(Target),
     Destroy(Target),
     Log {
@@ -65,6 +68,8 @@ pub enum HelpTopic {
     Setup,
     Doctor,
     Status,
+    Diff,
+    Apply,
     Stop,
     Destroy,
     Log,
@@ -81,8 +86,19 @@ pub struct PolicyFlags {
     pub deny_hosts: Vec<HostRule>,
     pub cpus: Option<u16>,
     pub memory_mib: Option<u32>,
+    pub storage: Option<StorageMode>,
+    /// Only together with a storage mode that has a disk.
+    pub disk_mib: Option<u64>,
     /// Grant what the project asks for even if it is not approved.
     pub trust_project_policy: bool,
+}
+
+/// A guest port to make available on the host's loopback interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortMapping {
+    pub guest: u16,
+    /// `None` takes any free port.
+    pub host: Option<u16>,
 }
 
 /// How to treat commands that install packages.
@@ -99,8 +115,15 @@ pub struct ExecOptions {
     pub egress_proxy_sock: Option<PathBuf>,
     pub ca_cert: Option<PathBuf>,
     pub isolated: bool,
-    /// `None` leaves it to `$FEND_FORWARD_PORTS`.
+    /// Image of a root filesystem to use instead of fend's own.
+    pub rootfs: Option<PathBuf>,
+    /// Their paths may still be relative.
+    pub ro_shares: Vec<ExtraShare>,
+    /// Whether to forward every port that the command opens. `None` leaves it to
+    /// `$FEND_FORWARD_PORTS`.
     pub forward_ports: Option<bool>,
+    /// Ports to forward in any case.
+    pub port_mappings: Vec<PortMapping>,
     pub env_files: Vec<PathBuf>,
     pub audit: AuditMode,
     pub workspace: Option<PathBuf>,
@@ -115,7 +138,10 @@ impl Default for ExecOptions {
             egress_proxy_sock: None,
             ca_cert: None,
             isolated: false,
+            rootfs: None,
+            ro_shares: Vec::new(),
             forward_ports: None,
+            port_mappings: Vec::new(),
             env_files: Vec::new(),
             audit: AuditMode::Enforce(DEFAULT_AUDIT_THRESHOLD),
             workspace: None,
@@ -138,6 +164,15 @@ pub struct SetupOptions {
     pub force_downloads: bool,
     pub skip_claude: bool,
     pub verbose: bool,
+}
+
+/// Whose staged changes to look at or apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagedOptions {
+    pub workspace: Option<PathBuf>,
+    /// Needed if the project has several VMs with staged changes.
+    pub vm_id: Option<String>,
+    pub json: bool,
 }
 
 /// Whose VMs to act on.
@@ -306,6 +341,42 @@ impl Args {
             })
     }
 
+    /// `<tag>=<host_path>`
+    fn share(&mut self, option: &str) -> Result<ExtraShare> {
+        let text = self.value(option)?;
+        let (tag, path) = text
+            .split_once('=')
+            .filter(|(_, path)| !path.is_empty())
+            .ok_or_else(|| invalid(option, format!("{text:?} is not <tag>=<host_path>")))?;
+        ExtraShare::check_tag(tag).map_err(|error| invalid(option, error))?;
+        Ok(ExtraShare {
+            tag: tag.to_string(),
+            host_path: path.into(),
+        })
+    }
+
+    /// `<guest>[:<host>]`
+    fn port_mapping(&mut self, option: &str) -> Result<PortMapping> {
+        let text = self.value(option)?;
+        let port = |port: &str| {
+            let port = port.parse().ok().filter(|port| *port != 0);
+            port.ok_or_else(|| {
+                let reason = format!("{text:?} is not <guest>[:<host>] with ports from 1 to 65535");
+                invalid(option, reason)
+            })
+        };
+        Ok(match text.split_once(':') {
+            Some((guest, host)) => PortMapping {
+                guest: port(guest)?,
+                host: Some(port(host)?),
+            },
+            None => PortMapping {
+                guest: port(&text)?,
+                host: None,
+            },
+        })
+    }
+
     fn unknown_option(&mut self, option: String) -> CliError {
         match self.inline.take() {
             Some((option, value)) => CliError::UnknownOption(format!("{option}={value}")),
@@ -344,6 +415,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
         HelpTopic::Setup => parse_setup(args),
         HelpTopic::Doctor => parse_json(topic, args, |json| Command::Doctor { json }),
         HelpTopic::Status => parse_json(topic, args, |json| Command::Status { json }),
+        HelpTopic::Diff => parse_staged(topic, args, Command::Diff),
+        HelpTopic::Apply => parse_staged(topic, args, Command::Apply),
         HelpTopic::Stop => parse_target(topic, args, Command::Stop),
         HelpTopic::Destroy => parse_target(topic, args, Command::Destroy),
         HelpTopic::Log => parse_log(args),
@@ -362,6 +435,8 @@ fn subcommand(name: &str) -> Option<HelpTopic> {
         "setup" => HelpTopic::Setup,
         "doctor" => HelpTopic::Doctor,
         "status" => HelpTopic::Status,
+        "diff" => HelpTopic::Diff,
+        "apply" => HelpTopic::Apply,
         "stop" => HelpTopic::Stop,
         "destroy" => HelpTopic::Destroy,
         "log" => HelpTopic::Log,
@@ -409,10 +484,41 @@ fn parse_policy_flag(flags: &mut PolicyFlags, option: &str, args: &mut Args) -> 
             let rule = HostRule::parse_allowing_any(&args.value(option)?);
             flags.deny_hosts.push(rule.map_err(|e| invalid(option, e))?);
         }
+        "--storage" => {
+            let text = args.value(option)?;
+            // `StorageMode::parse` ignores case, unlike the other options here.
+            let mode = StorageMode::ALL
+                .into_iter()
+                .find(|mode| mode.as_str() == text)
+                .ok_or_else(|| {
+                    let reason = format!("{text:?} is not direct-rw, persistent-disk or staged");
+                    invalid(option, reason)
+                })?;
+            flags.storage = Some(mode);
+        }
+        "--disk-mb" => {
+            let size = args.positive(option)?;
+            if size > MAX_DISK_MIB {
+                return Err(invalid(
+                    option,
+                    format!("at most {MAX_DISK_MIB} is possible"),
+                ));
+            }
+            flags.disk_mib = Some(size);
+        }
         "--trust-project-policy" => flags.trust_project_policy = true,
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// A disk size must not be ignored silently.
+fn check_storage_flags(flags: &PolicyFlags) -> Result<()> {
+    if flags.disk_mib.is_some() && !flags.storage.is_some_and(StorageMode::uses_disk) {
+        let reason = "only --storage persistent-disk and --storage staged use a disk";
+        return Err(invalid("--disk-mb", reason));
+    }
+    Ok(())
 }
 
 /// `fend run`, `fend shell`, `fend claude`, and a command without subcommand,
@@ -449,8 +555,27 @@ fn parse_exec(topic: HelpTopic, mut args: Args) -> Result<Command> {
             "--egress-proxy-sock" => options.egress_proxy_sock = Some(args.path(&option)?),
             "--ca-cert" => options.ca_cert = Some(args.path(&option)?),
             "--isolated" => options.isolated = true,
+            "--rootfs" => options.rootfs = Some(args.path(&option)?),
+            "--ro-share" => {
+                let share = args.share(&option)?;
+                if options.ro_shares.iter().any(|other| other.tag == share.tag) {
+                    let reason = format!("the tag {:?} is used twice", share.tag);
+                    return Err(invalid(&option, reason));
+                }
+                options.ro_shares.push(share);
+            }
             "--forward-ports" => options.forward_ports = Some(true),
             "--no-forward-ports" => options.forward_ports = Some(false),
+            "--forward-port" => {
+                let mapping = args.port_mapping(&option)?;
+                let is_taken = |other: &PortMapping| other.host == mapping.host;
+                if let (Some(host), true) =
+                    (mapping.host, options.port_mappings.iter().any(is_taken))
+                {
+                    return Err(invalid(&option, format!("host port {host} is used twice")));
+                }
+                options.port_mappings.push(mapping);
+            }
             "--env-file" => options.env_files.push(args.path(&option)?),
             "--no-audit" => no_audit = true,
             "--audit-threshold" => threshold = Some(args.severity(&option)?),
@@ -467,6 +592,7 @@ fn parse_exec(topic: HelpTopic, mut args: Args) -> Result<Command> {
         }
     }
 
+    check_storage_flags(&options.policy)?;
     options.audit = match (no_audit, threshold) {
         (true, Some(_)) => return Err(CliError::Conflict("--no-audit", "--audit-threshold")),
         (true, None) => AuditMode::Off,
@@ -583,6 +709,28 @@ fn parse_json(topic: HelpTopic, args: Args, build: fn(bool) -> Command) -> Resul
     })
 }
 
+fn parse_staged(
+    topic: HelpTopic,
+    args: Args,
+    build: fn(StagedOptions) -> Command,
+) -> Result<Command> {
+    let mut options = StagedOptions::default();
+    let complete = parse_options(args, |option, args| {
+        match option {
+            "--workspace" => options.workspace = Some(args.path(option)?),
+            "--vm" => options.vm_id = Some(args.value(option)?),
+            "--json" => options.json = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    Ok(if complete {
+        build(options)
+    } else {
+        Command::Help(topic)
+    })
+}
+
 fn parse_target(topic: HelpTopic, args: Args, build: fn(Target) -> Command) -> Result<Command> {
     let mut workspace = None;
     let mut all = false;
@@ -641,11 +789,11 @@ fn parse_policy(mut args: Args) -> Result<Command> {
         }
         Ok(true)
     })?;
-    Ok(if complete {
-        Command::Policy(options)
-    } else {
-        Command::Help(HelpTopic::Policy)
-    })
+    if !complete {
+        return Ok(Command::Help(HelpTopic::Policy));
+    }
+    check_storage_flags(&options.policy)?;
+    Ok(Command::Policy(options))
 }
 
 fn parse_policy_approve(args: Args) -> Result<Command> {
@@ -707,18 +855,41 @@ sandbox:
                               both destroyed afterwards.
   --cpus <n>                  Virtual CPUs of a new VM. Default: 2.
   --memory <mb>               Memory of a new VM. Default: 2048.
-  --forward-ports             Make ports that the command opens available on
+  --rootfs <path>             Boot from this raw root filesystem image instead of
+                              fend's own. It is never modified.
+  --ro-share <tag>=<path>     Share another host directory with the VM, which finds
+                              it by its tag and cannot change it. Repeatable.
+  --forward-port <guest>[:<host>]
+                              Make a port of the VM available on localhost, by
+                              default on any free port. Repeatable.
+  --forward-ports             Make all ports that the command opens available on
                               localhost. Default: $FEND_FORWARD_PORTS, or off.
   --no-forward-ports          Do not, whatever $FEND_FORWARD_PORTS says.
   --env-file <path>           Set variables from a KEY=VALUE file. Repeatable.
   --timeout <secs>            How long the VM may take to start the command.
                               Default: 60.
+
+storage:
+  --storage <mode>            Where changes to the project go:
+                              direct-rw        to the project itself (default)
+                              persistent-disk  to a disk that fend keeps for the
+                                               project, whose own directory the
+                                               VM does not see
+                              staged           to a disk of the VM, on top of the
+                                               read-only project, until you use
+                                               `fend apply`. What is not applied
+                                               is lost when the VM stops.
+                              With --isolated, the disk is always deleted at the
+                              end.
+  --disk-mb <n>               Size of that disk. Default: 4096. The size of a
+                              persistent disk cannot be changed later.
 ";
 
 const AUDIT_FLAGS: &str = "
 package installs:
   --audit-threshold <sev>     Block installs with findings of at least this
                               severity: low, medium, high (default) or critical.
+                              Audits need --storage direct-rw.
   --no-audit                  Install without an audit.
 ";
 
@@ -742,6 +913,8 @@ subcommands:
   audit    Check the project's lockfiles for known vulnerabilities.
   policy   Show what the sandbox may access.
   status   List running VMs.
+  diff     Show what a VM with --storage staged has changed.
+  apply    Make these changes in the project.
   log      Show the network activity of running VMs.
   stop     Stop a project's VM.
   destroy  Stop a project's VM and empty its package cache.
@@ -803,18 +976,59 @@ usage: fend doctor [--json]
 Check whether this machine can run VMs. The exit code is 1 if it cannot.
 "
         .to_string(),
-        HelpTopic::Status => "usage: fend status [--json]\n\nList running VMs.\n".to_string(),
+        HelpTopic::Status => "\
+usage: fend status [--json]
+
+List running VMs with their resources and storage, and the limits that the
+policies of the organization and the user set. JSON only has the VMs.
+"
+        .to_string(),
+        HelpTopic::Diff => "\
+usage: fend diff [--workspace <path>] [--vm <id>] [--json]
+
+Show which files the project's VM with --storage staged has added, modified or
+deleted. The project does not have these changes until you use `fend apply`.
+
+options:
+  --workspace <path>  Project to look at. Default: current directory.
+  --vm <id>           Which VM, if the project has several; see `fend status`.
+  --json              Print JSON.
+
+Changes that could run commands on this host, such as those to .git and
+.fend.toml, or symlinks out of the project, are listed as blocked. `fend apply`
+leaves them out.
+"
+        .to_string(),
+        HelpTopic::Apply => "\
+usage: fend apply [--workspace <path>] [--vm <id>] [--json]
+
+Make the changes in the project that its VM with --storage staged has kept to
+itself. See `fend diff` for what they are. Files that you have changed meanwhile
+are replaced if the VM has changed them too.
+
+options:
+  --workspace <path>  Project to change. Default: current directory.
+  --vm <id>           Which VM, if the project has several; see `fend status`.
+  --json              Print JSON.
+
+Changes that could run commands on this host, such as those to .git and
+.fend.toml, or symlinks out of the project, are blocked. The exit code is then 1,
+although all others were applied.
+"
+        .to_string(),
         HelpTopic::Stop => "\
 usage: fend stop [--workspace <path> | --all]
 
-Stop the VMs of a project, by default of the current directory.
+Stop the VMs of a project, by default of the current directory. Staged changes
+that were not applied are lost.
 "
         .to_string(),
         HelpTopic::Destroy => "\
 usage: fend destroy [--workspace <path> | --all]
 
 Stop the VMs of a project, by default of the current directory, and empty their
-package caches.
+package caches. Staged changes that were not applied are lost. The disk of
+--storage persistent-disk is kept.
 "
         .to_string(),
         HelpTopic::Log => "\
@@ -827,8 +1041,8 @@ Show the network activity of all running VMs, or of those of one project.
 usage: fend policy [options]
        fend policy approve [--workspace <dir>]
 
-Show what a command with these options may access, after combining the policies
-of the organization, the user, the project and the command line.
+Show what a command with these options may access and use, after combining the
+policies of the organization, the user, the project and the command line.
 
 Hosts and presets in a project's .fend.toml need your approval. `approve` shows
 them and approves the file until it changes.
@@ -839,6 +1053,8 @@ options:
   --preset <name>             Repeatable.
   --allow-host <host[:port]>  Repeatable.
   --deny-host <host>          Repeatable.
+  --storage <mode>            direct-rw, persistent-disk or staged
+  --disk-mb <n>               Size of the disk of the latter two.
   --trust-project-policy      Include what the project asks for without approval.
   --list-presets              List the built-in presets instead.
   --json                      Print JSON.
@@ -895,6 +1111,9 @@ mod tests {
             (&["setup", "-h"], Topic::Setup),
             (&["doctor", "-h"], Topic::Doctor),
             (&["status", "-h"], Topic::Status),
+            (&["diff", "-h"], Topic::Diff),
+            (&["apply", "--json", "-h"], Topic::Apply),
+            (&["help", "apply"], Topic::Apply),
             (&["stop", "-h"], Topic::Stop),
             (&["destroy", "-h"], Topic::Destroy),
             (&["log", "-h"], Topic::Log),
@@ -961,6 +1180,17 @@ mod tests {
             "--cpus",
             "4",
             "--memory=4096",
+            "--storage",
+            "staged",
+            "--disk-mb=8192",
+            "--rootfs",
+            "root.img",
+            "--ro-share",
+            "docs=../docs",
+            "--ro-share=data=/a=b",
+            "--forward-port",
+            "3000",
+            "--forward-port=80:8080",
             "--env-file",
             ".env",
             "--env-file",
@@ -987,12 +1217,35 @@ mod tests {
                     deny_hosts: vec![HostRule::parse_allowing_any("*").unwrap()],
                     cpus: Some(4),
                     memory_mib: Some(4096),
+                    storage: Some(StorageMode::Staged),
+                    disk_mib: Some(8192),
                     trust_project_policy: true,
                 },
                 egress_proxy_sock: Some("/run/p.sock".into()),
                 ca_cert: Some("ca.pem".into()),
                 isolated: true,
+                rootfs: Some("root.img".into()),
+                ro_shares: vec![
+                    ExtraShare {
+                        tag: "docs".into(),
+                        host_path: "../docs".into(),
+                    },
+                    ExtraShare {
+                        tag: "data".into(),
+                        host_path: "/a=b".into(),
+                    },
+                ],
                 forward_ports: Some(true),
+                port_mappings: vec![
+                    PortMapping {
+                        guest: 3000,
+                        host: None,
+                    },
+                    PortMapping {
+                        guest: 80,
+                        host: Some(8080),
+                    },
+                ],
                 env_files: vec![".env".into(), ".env.local".into()],
                 audit: AuditMode::Enforce(Severity::Moderate),
                 workspace: Some("/p".into()),
@@ -1069,6 +1322,101 @@ mod tests {
             let error = error(args);
             assert!(error.contains(expected), "{args:?}: {error}");
         }
+    }
+
+    #[test]
+    fn storage_options() {
+        assert_eq!(run(&["a"]).0.policy.storage, None);
+        for mode in StorageMode::ALL {
+            let (options, _) = run(&["--storage", mode.as_str(), "a"]);
+            assert_eq!(options.policy.storage, Some(mode));
+            assert_eq!(options.policy.disk_mib, None);
+        }
+        let max = MAX_DISK_MIB.to_string();
+        let too_large = (MAX_DISK_MIB + 1).to_string();
+        // The order does not matter.
+        let (options, _) = run(&["--disk-mb", &max, "--storage=persistent-disk", "a"]);
+        assert_eq!(options.policy.disk_mib, Some(MAX_DISK_MIB));
+
+        for command in [&["run", "a"][..], &["shell"], &["claude"], &["policy"]] {
+            for (args, expected) in [
+                (&["--storage"][..], "--storage needs a value"),
+                (&["--storage=overlay"], "not direct-rw, persistent-disk or"),
+                (&["--storage=Staged"], "not direct-rw, persistent-disk or"),
+                (&["--storage=staged", "--disk-mb=0"], "invalid --disk-mb"),
+                (&["--storage=staged", "--disk-mb=4GB"], "invalid --disk-mb"),
+                (
+                    &["--storage=staged", "--disk-mb", &too_large],
+                    "invalid --disk-mb: at most",
+                ),
+                (&["--disk-mb=1"], "--storage staged use a disk"),
+                (
+                    &["--storage=direct-rw", "--disk-mb=1"],
+                    "--storage staged use a disk",
+                ),
+            ] {
+                let args = [&command[..1], args, &command[1..]].concat();
+                // Here, the command would be taken for the value.
+                if args.ends_with(&["--storage", "a"]) {
+                    continue;
+                }
+                let error = error(&args);
+                assert!(error.contains(expected), "{args:?}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_shares_and_ports_are_refused() {
+        for (args, expected) in [
+            (&["--rootfs"][..], "--rootfs needs a value"),
+            (&["--ro-share=docs"], "is not <tag>=<host_path>"),
+            (&["--ro-share=docs="], "is not <tag>=<host_path>"),
+            (&["--ro-share==/docs"], "invalid share tag"),
+            (&["--ro-share=a b=/docs"], "invalid share tag"),
+            (&["--ro-share=tools=/docs"], "is reserved"),
+            (&["--ro-share=a=/x", "--ro-share=a=/y"], "\"a\" is used"),
+            (&["--forward-port="], "--forward-port needs a value"),
+            (&["--forward-port=0"], "invalid --forward-port"),
+            (&["--forward-port=65536"], "invalid --forward-port"),
+            (&["--forward-port=http"], "invalid --forward-port"),
+            (&["--forward-port=80:"], "invalid --forward-port"),
+            (&["--forward-port=:80"], "invalid --forward-port"),
+            (&["--forward-port=80:0"], "invalid --forward-port"),
+            (&["--forward-port=1:2:3"], "invalid --forward-port"),
+            (
+                &["--forward-port=1:80", "--forward-port=2:80"],
+                "host port 80 is used twice",
+            ),
+        ] {
+            let error = error(args);
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        // These get different ports.
+        let (options, _) = run(&["--forward-port=80", "--forward-port=80", "a"]);
+        assert_eq!(options.port_mappings.len(), 2);
+        // Only what starts a command has these.
+        for option in ["--rootfs=/r", "--ro-share=a=/a", "--forward-port=1"] {
+            assert!(error(&["policy", option]).contains("unknown option"));
+        }
+    }
+
+    #[test]
+    fn help_describes_the_storage_and_port_options() {
+        for topic in [HelpTopic::Run, HelpTopic::Shell, HelpTopic::Claude] {
+            let help = help(topic);
+            for option in [
+                "--storage <mode>",
+                "--disk-mb <n>",
+                "--rootfs <path>",
+                "--ro-share <tag>=<path>",
+                "--forward-port <guest>[:<host>]",
+            ] {
+                assert!(help.contains(option), "{option}: {help}");
+            }
+            assert!(StorageMode::ALL.iter().all(|m| help.contains(m.as_str())));
+        }
+        assert!(help(HelpTopic::Policy).contains("--storage <mode>"));
     }
 
     #[test]
@@ -1189,6 +1537,51 @@ mod tests {
         assert!(error(&["status", "--all"]).contains("unknown option"));
         assert!(error(&["doctor", "x"]).contains("unexpected argument"));
         assert!(error(&["log", "--"]).contains("unexpected argument"));
+    }
+
+    #[test]
+    fn diff_and_apply_options() {
+        for (name, build) in [
+            ("diff", Command::Diff as fn(StagedOptions) -> Command),
+            ("apply", Command::Apply),
+        ] {
+            assert_eq!(parse_words(&[name]), Ok(build(StagedOptions::default())));
+            assert_eq!(
+                parse_words(&[name, "--json", "--vm", "vm-1", "--workspace=/p"]),
+                Ok(build(StagedOptions {
+                    workspace: Some("/p".into()),
+                    vm_id: Some("vm-1".to_string()),
+                    json: true,
+                }))
+            );
+            for (args, expected) in [
+                (&["--vm"][..], "--vm needs a value"),
+                (&["--json=1"], "--json does not take a value"),
+                (&["--all"], "unknown option"),
+                (&["src/a"], "unexpected argument"),
+                (&["--"], "unexpected argument"),
+            ] {
+                let error = error(&[&[name], args].concat());
+                assert!(error.contains(expected), "{args:?}: {error}");
+            }
+            // The programs of that name are still available.
+            assert_eq!(run(&["--", name, "a"]).1, [name, "a"]);
+            assert!(error(&["--isolated", name]).contains("before its options"));
+        }
+        let general = help(HelpTopic::General);
+        assert!(general.contains("\n  diff ") && general.contains("\n  apply "));
+        for topic in [HelpTopic::Diff, HelpTopic::Apply] {
+            let help = help(topic);
+            for expected in [
+                "--workspace <path>",
+                "--vm <id>",
+                "--json",
+                ".git",
+                "blocked",
+            ] {
+                assert!(help.contains(expected), "{expected}: {help}");
+            }
+        }
     }
 
     #[test]

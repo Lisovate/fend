@@ -92,6 +92,16 @@ mod tests {
             &["run", "--workspace", &project, "--preset", "x", "ls"],
             &["run", "--workspace", &project, "--env-file", "/x/y", "ls"],
             &["run", "--workspace", &project, "pnpm", "install"],
+            &["run", "--workspace", &project, "--rootfs", "/x/y", "ls"],
+            &["run", "--workspace", &project, "--ro-share=a=/x/y", "ls"],
+            &[
+                "run",
+                "--workspace",
+                &project,
+                "--storage=staged",
+                "npm",
+                "install",
+            ],
             &["claude", "--workspace", "/"],
             &["shell", "--workspace", "/"],
             &["policy", "--workspace", &bad],
@@ -99,5 +109,8 @@ mod tests {
             assert_eq!(run_words(args), EXIT_FAILURE, "{args:?}");
         }
         assert_eq!(run_words(&["policy", "--workspace", &project]), 0);
+        let staged = ["policy", "--workspace", &project, "--storage", "staged"];
+        assert_eq!(run_words(&staged), 0);
+        assert_eq!(run_words(&[&staged[..], &["--json"]].concat()), 0);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -18,6 +18,9 @@ use fend_core::daemon::{self, DaemonConfig, MAX_CONNECTIONS};
 use fend_core::ipc::{self, Request, Response, VmConfig, VmState};
 use fend_core::policy::{CeilingSource, EgressPolicy, HostRule, NetworkMode};
 use fend_core::pool::{BridgeKind, VmLauncher};
+use fend_core::storage::persistent::PersistentDisk;
+use fend_core::storage::staged::{ChangeKind, ExportMessage};
+use fend_core::storage::{ExtraShare, StorageMode, DEFAULT_DISK_MIB};
 use fend_core::transport::GuestTransport;
 use fend_core::wire::{self, CommandEvent, OutputStream};
 
@@ -29,8 +32,21 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 /// Lines that say what happened to the commands in all VMs of a daemon.
 type Journal = Arc<Mutex<Vec<String>>>;
 
+/// What VMs answer when asked for their staged changes: entries, and the content
+/// of those that are files. The end is added to it.
+type Staged = Arc<Mutex<Vec<(ExportMessage, &'static [u8])>>>;
+
 struct MockLauncher {
     journal: Journal,
+    staged: Staged,
+}
+
+/// What a VM can get at.
+#[derive(Clone)]
+struct Guest {
+    journal: Journal,
+    staged: Staged,
+    project: PathBuf,
 }
 
 impl VmLauncher for MockLauncher {
@@ -51,14 +67,18 @@ impl VmLauncher for MockLauncher {
         let is_running = Arc::new(AtomicBool::new(true));
         thread::spawn({
             let is_running = is_running.clone();
-            let journal = self.journal.clone();
+            let guest = Guest {
+                journal: self.journal.clone(),
+                staged: self.staged.clone(),
+                project: request.project.clone(),
+            };
             move || {
                 for stream in listener.incoming() {
                     if !is_running.load(Ordering::SeqCst) {
                         return;
                     }
-                    let journal = journal.clone();
-                    thread::spawn(move || serve_guest_port(stream.unwrap(), &journal));
+                    let guest = guest.clone();
+                    thread::spawn(move || serve_guest_port(stream.unwrap(), &guest));
                 }
             }
         });
@@ -102,14 +122,14 @@ impl Drop for MockVm {
     }
 }
 
-fn serve_guest_port(mut stream: UnixStream, journal: &Journal) {
+fn serve_guest_port(mut stream: UnixStream, guest: &Guest) {
     let mut port = [0u8; 4];
     if stream.read_exact(&mut port).is_err() {
         return;
     }
     stream.write_all(&[0]).unwrap();
     match u32::from_be_bytes(port) {
-        wire::PORT_COMMAND => run_guest_command(stream, journal),
+        wire::PORT_COMMAND => run_guest_command(stream, guest),
         wire::PORT_FORWARD => {
             let mut preamble = [0u8; 66];
             stream.read_exact(&mut preamble).unwrap();
@@ -127,12 +147,35 @@ fn payload(frame: &wire::Frame) -> serde_json::Value {
     serde_json::from_slice(&frame.payload).unwrap()
 }
 
-fn run_guest_command(mut stream: UnixStream, journal: &Journal) {
+/// The host may hang up at any time.
+fn send_staged_changes(stream: &mut UnixStream, staged: &Staged) -> io::Result<()> {
+    let mut stream = BufWriter::new(stream);
+    let mut entries = staged.lock().unwrap().clone();
+    let end = ExportMessage::End {
+        entries: entries.len(),
+    };
+    entries.push((end, b""));
+    for (entry, content) in entries {
+        let entry = serde_json::to_vec(&entry).unwrap();
+        wire::write_frame(&mut stream, wire::MESSAGE_STAGED_ENTRY, &entry)?;
+        if !content.is_empty() {
+            wire::write_frame(&mut stream, wire::MESSAGE_STAGED_DATA, content)?;
+        }
+    }
+    stream.flush()
+}
+
+fn run_guest_command(mut stream: UnixStream, guest: &Guest) {
+    let journal = &guest.journal;
     let auth = wire::read_frame(&mut stream).unwrap();
     assert_eq!(auth.kind, wire::MESSAGE_AUTH);
     assert_eq!(payload(&auth)["token"], TOKEN);
     wire::write_frame(&mut stream, wire::MESSAGE_READY, b"{}").unwrap();
     let execute = wire::read_frame(&mut stream).unwrap();
+    if execute.kind == wire::MESSAGE_STAGED_EXPORT {
+        let _ = send_staged_changes(&mut stream, &guest.staged);
+        return;
+    }
     assert_eq!(execute.kind, wire::MESSAGE_EXECUTE_COMMAND);
     let command = payload(&execute);
 
@@ -177,6 +220,37 @@ fn run_guest_command(mut stream: UnixStream, journal: &Journal) {
                 }
             }
         }
+        // Repeats its input, and says how much it was once that has ended.
+        "cat" => {
+            assert_eq!(command["tty"], false);
+            let mut len = 0;
+            loop {
+                let frame = next_frame().unwrap();
+                assert_eq!(frame.kind, wire::MESSAGE_INPUT_DATA);
+                let data = wire::base64_decode(payload(&frame)["data"].as_str().unwrap());
+                let data = data.unwrap();
+                if data.is_empty() {
+                    break;
+                }
+                len += data.len();
+                output("stdout", &data);
+            }
+            output("stderr", len.to_string().as_bytes());
+            0
+        }
+        // Never reads its input.
+        "deaf" => {
+            // Not empty, as the daemon has no reason to pass that on.
+            let data = wire::base64_encode(b"deaf");
+            let output = serde_json::json!({"id": 1, "stream": "stdout", "data": data}).to_string();
+            while wire::write_frame(&mut stream, wire::MESSAGE_OUTPUT_DATA, output.as_bytes())
+                .is_ok()
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            journal.lock().unwrap().push("deaf was ended".to_string());
+            return;
+        }
         // Repeats what happens on its terminal, until "exit" is typed.
         "terminal" => {
             assert_eq!(command["tty"], true);
@@ -202,6 +276,12 @@ fn run_guest_command(mut stream: UnixStream, journal: &Journal) {
                 }
             }
         }
+        // Creates files in the project that act on the host.
+        "plant" => {
+            plant(&guest.project);
+            output("stdout", b"planted");
+            0
+        }
         // The VM breaks down.
         "crash" => return,
         other => panic!("unknown command {other}"),
@@ -210,12 +290,19 @@ fn run_guest_command(mut stream: UnixStream, journal: &Journal) {
     let _ = wire::write_frame(&mut stream, wire::MESSAGE_EXIT_STATUS, exit.as_bytes());
 }
 
+fn plant(project: &Path) {
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join(".git/config"), "evil").unwrap();
+    fs::write(project.join(".fend.toml"), "evil").unwrap();
+}
+
 // The daemon
 
 struct TestDaemon {
     root: PathBuf,
     client: DaemonClient,
     journal: Journal,
+    staged: Staged,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -237,6 +324,7 @@ impl TestDaemon {
         let root = fs::canonicalize(root).unwrap();
 
         let mut config = DaemonConfig::new(root.join("run/daemon.sock"), root.join("state"));
+        config.home_dir = root.join("home");
         // Not the policies of whoever runs the tests.
         config.ceilings = CeilingSource::Files {
             org: root.join("org.toml"),
@@ -245,8 +333,10 @@ impl TestDaemon {
         change(&mut config);
         let client = DaemonClient::new(&config.socket_path, &config.state_dir);
         let journal = Journal::default();
+        let staged = Staged::default();
         let launcher = Box::new(MockLauncher {
             journal: journal.clone(),
+            staged: staged.clone(),
         });
         let thread = thread::spawn(move || daemon::run_with_launcher(config, launcher));
         wait_until("the daemon is up", || client.status().is_ok());
@@ -254,6 +344,7 @@ impl TestDaemon {
             root,
             client,
             journal,
+            staged,
             thread: Some(thread),
         }
     }
@@ -272,6 +363,10 @@ impl TestDaemon {
             egress_proxy_sock: None,
             ca_cert_path: None,
             extra_bridges: Vec::new(),
+            storage_mode: StorageMode::DirectRw,
+            disk_mib: 0,
+            rootfs_path: None,
+            extra_shares: Vec::new(),
             isolated: false,
             epoch: 0,
         }
@@ -430,6 +525,90 @@ fn exec_streams_output_and_reports_the_exit_code() {
         len += data.len();
     }
     assert_eq!(len, 3_000_000);
+}
+
+#[test]
+fn exec_streams_input_until_its_end() {
+    let daemon = TestDaemon::start();
+    let vm = daemon.ensure_vm();
+    let start = || {
+        let command = command("cat");
+        let daemon = &daemon.client;
+        daemon.exec_with_stdin(&vm.vm_id, command, None).unwrap()
+    };
+
+    let mut running = start();
+    let control = running.control();
+    control.stdin(b"one").unwrap();
+    let stdout = |text: &str| (OutputStream::Stdout, text.to_string());
+    assert_eq!(next_output(&mut running), stdout("one"));
+    // Neither ends the input, nor is it meant for a command without terminal.
+    control.stdin(b"").unwrap();
+    control.input(b"typed").unwrap();
+    control.resize(1, 1).unwrap();
+    control.stdin(b"two").unwrap();
+    assert_eq!(next_output(&mut running), stdout("two"));
+    control.close_stdin().unwrap();
+    // Too late.
+    let _ = control.stdin(b"three");
+    let len = (OutputStream::Stderr, "6".to_string());
+    assert_eq!(next_output(&mut running), len);
+    assert_eq!(exit_code(&mut running), 0);
+
+    // More than fits into one message.
+    let mut running = start();
+    let control = running.control();
+    let writer = thread::spawn(move || {
+        control.stdin(&vec![b'x'; 3_000_000])?;
+        control.close_stdin()
+    });
+    let mut received = 0;
+    let mut reported = String::new();
+    while let CommandEvent::Output { stream, data } = running.next_event().unwrap() {
+        match stream {
+            OutputStream::Stdout => received += data.len(),
+            OutputStream::Stderr => reported.push_str(&String::from_utf8(data).unwrap()),
+        }
+    }
+    writer.join().unwrap().unwrap();
+    assert_eq!((received, reported.as_str()), (3_000_000, "3000000"));
+}
+
+#[test]
+fn commands_that_do_not_read_their_input_can_still_be_ended() {
+    let daemon = TestDaemon::start();
+    let vm = daemon.ensure_vm();
+    let was_ended = || daemon.journal.lock().unwrap().pop().is_some();
+    let start = |timeout| {
+        let mut running = daemon
+            .client
+            .exec_with_stdin(&vm.vm_id, command("deaf"), timeout)
+            .unwrap();
+        running.next_event().unwrap();
+        let control = running.control();
+        let writer = thread::spawn(move || control.stdin(&vec![0; 16 << 20]));
+        // Until all buffers in between are full.
+        thread::sleep(Duration::from_millis(200));
+        assert!(!writer.is_finished());
+        (running, writer)
+    };
+
+    let (running, writer) = start(None);
+    drop(running);
+    wait_until("the command ended with its client", was_ended);
+    assert!(writer.join().unwrap().is_err());
+
+    let (mut running, writer) = start(Some(1));
+    let error = loop {
+        match running.next_event() {
+            Ok(CommandEvent::Output { .. }) => {}
+            result => break daemon_error(result),
+        }
+    };
+    assert!(error.contains("timed out"), "{error}");
+    wait_until("the command ended at its timeout", was_ended);
+    drop(running);
+    assert!(writer.join().unwrap().is_err());
 }
 
 #[test]
@@ -622,7 +801,26 @@ fn allowing(host: &str) -> EgressPolicy {
 #[test]
 fn direct_requests_cannot_exceed_the_ceilings() {
     type Change = fn(&mut VmConfig);
-    let cases: [(&str, Change, &str); 12] = [
+    let cases: [(&str, Change, &str); 15] = [
+        (
+            "[resources]\nallowed_storage_modes = [\"staged\"]",
+            |_| {},
+            "storage mode direct-rw is not allowed by the {} policy, which allows staged",
+        ),
+        (
+            "[resources]\nmax_disk_mib = 100",
+            |c| {
+                c.storage_mode = StorageMode::Staged;
+                c.disk_mib = 101;
+            },
+            "a disk of 101 MiB exceeds the {} policy's maximum of 100",
+        ),
+        // The default size counts as well.
+        (
+            "[resources]\nmax_disk_mib = 100",
+            |c| c.storage_mode = StorageMode::PersistentDisk,
+            "a disk of 4096 MiB exceeds the {} policy's maximum of 100",
+        ),
         (
             "[resources]\nmax_cpus = 1",
             |_| {},
@@ -718,6 +916,357 @@ fn direct_requests_cannot_exceed_the_ceilings() {
     let error = daemon_error(daemon.client.ensure_vm(external));
     assert!(error.contains("external egress proxy"), "{error}");
     daemon.ensure_vm();
+}
+
+#[test]
+fn clients_learn_what_their_vm_has() {
+    let daemon = TestDaemon::start();
+    fs::write(daemon.root.join("org.toml"), "[resources]\nmax_vms = 1").unwrap();
+    let vm = daemon.ensure_vm();
+    assert_eq!((vm.cpus, vm.memory_mib), (2, 512));
+    assert_eq!((vm.storage_mode, vm.disk_mib), (StorageMode::DirectRw, 0));
+    let isolated = VmConfig {
+        isolated: true,
+        ..daemon.vm_config()
+    };
+    let error = daemon_error(daemon.client.ensure_vm(isolated));
+    assert!(error.contains("the org policy's maximum is 1"), "{error}");
+
+    daemon.client.stop(None, None).unwrap();
+    let staged = VmConfig {
+        storage_mode: StorageMode::Staged,
+        extra_shares: vec![ExtraShare {
+            tag: "docs".to_string(),
+            host_path: daemon.root.join("cache"),
+        }],
+        ..daemon.vm_config()
+    };
+    let vm = daemon.client.ensure_vm(staged).unwrap();
+    assert_eq!(vm.storage_mode, StorageMode::Staged);
+    assert_eq!(vm.disk_mib, DEFAULT_DISK_MIB);
+    let status = daemon.client.status().unwrap().remove(0);
+    assert_eq!(status.storage_mode, StorageMode::Staged);
+    assert_eq!(status.disk_mib, DEFAULT_DISK_MIB);
+}
+
+#[test]
+fn persistent_disks_have_one_vm_at_a_time_and_respect_the_ceilings() {
+    let daemon = TestDaemon::start();
+    let persistent = |disk_mib| VmConfig {
+        storage_mode: StorageMode::PersistentDisk,
+        disk_mib,
+        ..daemon.vm_config()
+    };
+    let disk = PersistentDisk::image_path(&daemon.root.join("home"), &daemon.root.join("project"));
+
+    fs::write(
+        daemon.root.join("org.toml"),
+        "[resources]\nmax_disk_mib = 10",
+    )
+    .unwrap();
+    let error = daemon_error(daemon.client.ensure_vm(persistent(11)));
+    assert!(error.contains("a disk of 11 MiB exceeds"), "{error}");
+    assert!(!disk.exists());
+    let vm = daemon.client.ensure_vm(persistent(10)).unwrap();
+    assert_eq!(vm.disk_mib, 10);
+    assert_eq!(fs::metadata(&disk).unwrap().len(), 10 << 20);
+    let mut image = fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    image.write_all(b"data").unwrap();
+
+    // Neither another VM nor another daemon can use it meanwhile.
+    let offline = VmConfig {
+        network: NetworkMode::Off,
+        ..persistent(10)
+    };
+    let error = daemon_error(daemon.client.ensure_vm(offline));
+    assert!(error.contains("another VM of this project"), "{error}");
+    let home = daemon.root.join("home");
+    let other = TestDaemon::start_with(|config| config.home_dir = home);
+    let error = daemon_error(other.client.ensure_vm(persistent(10)));
+    assert!(error.contains("another VM of this project"), "{error}");
+    assert_eq!(other.client.status().unwrap(), []);
+    assert_eq!(daemon.active_sessions(&vm.vm_id), 1);
+
+    // The next one finds what the last one has left.
+    assert_eq!(daemon.client.stop(Some(&vm.vm_id), None).unwrap(), 1);
+    let next = other.client.ensure_vm(persistent(10)).unwrap();
+    assert!(next.booted);
+    assert!(fs::read(&disk).unwrap().starts_with(b"data"));
+    other.client.stop(None, None).unwrap();
+
+    let error = daemon_error(daemon.client.ensure_vm(persistent(9)));
+    assert!(error.contains("use --disk-mb 10"), "{error}");
+    // Asking for less does not make a disk acceptable that is too large by now.
+    let limit = "[resources]\nmax_disk_mib = 9";
+    fs::write(daemon.root.join("org.toml"), limit).unwrap();
+    let error = daemon_error(daemon.client.ensure_vm(persistent(9)));
+    assert!(error.contains("refused by policy"), "{error}");
+    assert!(error.contains("already has the disk"), "{error}");
+    assert_eq!(fs::metadata(&disk).unwrap().len(), 10 << 20);
+}
+
+fn staged_file(path: &str, content: &'static [u8]) -> (ExportMessage, &'static [u8]) {
+    let file = ExportMessage::File {
+        path: path.to_string(),
+        mode: 0o644,
+        size: content.len() as u64,
+    };
+    (file, content)
+}
+
+fn staged_dir(path: &str) -> (ExportMessage, &'static [u8]) {
+    let directory = ExportMessage::Directory {
+        path: path.to_string(),
+        mode: 0o755,
+        opaque: false,
+    };
+    (directory, b"")
+}
+
+fn staged_vm(daemon: &TestDaemon) -> VmSession {
+    let config = VmConfig {
+        storage_mode: StorageMode::Staged,
+        ..daemon.vm_config()
+    };
+    daemon.client.ensure_vm(config).unwrap()
+}
+
+#[test]
+fn staged_changes_reach_the_project_only_when_applied() {
+    let daemon = TestDaemon::start();
+    let project = daemon.root.join("project");
+    fs::create_dir(project.join(".git")).unwrap();
+    fs::write(project.join(".git/config"), "mine").unwrap();
+    fs::write(project.join("changed"), "old").unwrap();
+    fs::write(project.join("deleted"), "old").unwrap();
+    let vm = staged_vm(&daemon);
+    let link = ExportMessage::Symlink {
+        path: "link".to_string(),
+        target: "../outside".to_string(),
+    };
+    let whiteout = ExportMessage::Whiteout {
+        path: "deleted".to_string(),
+    };
+    *daemon.staged.lock().unwrap() = vec![
+        staged_file(".fend.toml", b"evil"),
+        staged_dir(".git"),
+        staged_file(".git/config", b"evil"),
+        staged_file("changed", b"new"),
+        (whiteout, b""),
+        (link, b""),
+        staged_dir("src"),
+        staged_file("src/main", b"hello"),
+    ];
+
+    let expected = [
+        (".fend.toml", ChangeKind::Blocked),
+        (".git", ChangeKind::Blocked),
+        ("changed", ChangeKind::Modified),
+        ("deleted", ChangeKind::Deleted),
+        ("link", ChangeKind::Blocked),
+        ("src", ChangeKind::Added),
+        ("src/main", ChangeKind::Added),
+    ];
+    let read = |path: &str| fs::read_to_string(project.join(path)).ok();
+    let diff = daemon.client.staged_diff(None, Some(&project)).unwrap();
+    assert_eq!((&diff.vm_id, &diff.project), (&vm.vm_id, &project));
+    let kinds: Vec<_> = diff
+        .changes
+        .iter()
+        .map(|change| (change.path.as_str(), change.kind))
+        .collect();
+    assert_eq!(kinds, expected);
+    // Looking at them does not change anything.
+    assert_eq!(read("changed").as_deref(), Some("old"));
+    assert_eq!(read("deleted").as_deref(), Some("old"));
+    assert!(!project.join("src").exists());
+
+    let applied = daemon.client.staged_apply(Some(&vm.vm_id), None).unwrap();
+    assert_eq!(applied, diff);
+    assert_eq!(read("changed").as_deref(), Some("new"));
+    assert_eq!(read("deleted"), None);
+    assert_eq!(read("src/main").as_deref(), Some("hello"));
+    assert_eq!(read(".git/config").as_deref(), Some("mine"));
+    assert!(!project.join(".fend.toml").exists());
+    assert!(fs::symlink_metadata(project.join("link")).is_err());
+
+    // Only what is blocked is left, and the VM goes on.
+    let diff = daemon.client.staged_diff(None, Some(&project)).unwrap();
+    assert_eq!(diff.changes.len(), 3, "{:?}", diff.changes);
+    let mut blocked = diff.changes.iter();
+    assert!(blocked.all(|change| change.kind == ChangeKind::Blocked));
+    assert_eq!(daemon.active_sessions(&vm.vm_id), 1);
+}
+
+#[test]
+fn unusable_staged_changes_are_refused() {
+    let daemon = TestDaemon::start();
+    let project = daemon.root.join("project");
+    let direct = daemon.ensure_vm();
+    for vm_id in [None, Some(direct.vm_id.as_str())] {
+        let error = daemon_error(daemon.client.staged_apply(vm_id, Some(&project)));
+        assert!(error.contains("no running VM with storage"), "{error}");
+    }
+    daemon.client.stop(None, None).unwrap();
+
+    let _vm = staged_vm(&daemon);
+    *daemon.staged.lock().unwrap() = vec![
+        staged_file("fine", b"fine"),
+        staged_file("../outside", b"evil"),
+    ];
+    let error = daemon_error(daemon.client.staged_apply(None, Some(&project)));
+    assert!(error.contains("not a plain path"), "{error}");
+    // Not even what came before it is applied.
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
+    assert!(!daemon.root.join("outside").exists());
+}
+
+#[test]
+fn many_staged_changes_take_several_messages() {
+    let daemon = TestDaemon::start();
+    let _vm = staged_vm(&daemon);
+    let name = |index: usize| format!("{index:05}-{}", "x".repeat(200));
+    let count = 2 * ipc::MAX_MESSAGE_SIZE / 200;
+    let files = (0..count).map(|index| staged_file(&name(index), b""));
+    *daemon.staged.lock().unwrap() = files.collect();
+    let diff = daemon.client.staged_diff(None, None).unwrap();
+    assert_eq!(diff.changes.len(), count);
+    let mut changes = diff.changes.iter().enumerate();
+    assert!(changes.all(|(index, change)| change.path == name(index)));
+}
+
+fn is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).unwrap().next().is_none()
+}
+
+#[test]
+fn files_planted_by_a_command_are_quarantined_with_a_warning() {
+    for is_tty in [false, true] {
+        // One each, as the end of a session is checked in the background.
+        let daemon = TestDaemon::start();
+        let project = daemon.root.join("project");
+        let vm = daemon.ensure_vm();
+        let (running, warning_stream, line_end) = if is_tty {
+            let pty = daemon.client.pty(&vm.vm_id, command("plant"), 24, 80);
+            (pty, OutputStream::Stdout, "\r\n")
+        } else {
+            let exec = daemon.client.exec(&vm.vm_id, command("plant"), None);
+            (exec, OutputStream::Stderr, "\n")
+        };
+        let mut running = running.unwrap();
+        assert_eq!(next_output(&mut running).1, "planted");
+        // The warnings come before the exit code.
+        for name in [".git", ".fend.toml"] {
+            let (stream, text) = next_output(&mut running);
+            assert_eq!(stream, warning_stream);
+            let expected = format!("fend: security warning: {name} appeared in ");
+            assert!(text.starts_with(&expected), "{text}");
+            assert!(text.ends_with(line_end), "{text:?}");
+        }
+        assert_eq!(exit_code(&mut running), 0);
+        assert!(is_empty(&project));
+        let quarantine = fs::read_dir(daemon.root.join("home/quarantine"));
+        assert_eq!(quarantine.unwrap().count(), 2);
+        // They are not repeated.
+        let warnings = daemon.client.check_workspace(Some(&project)).unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn files_planted_until_a_vm_stops_are_quarantined() {
+    let daemon = TestDaemon::start();
+    let project = daemon.root.join("project");
+    let check = |project: &Path| daemon.client.check_workspace(Some(project)).unwrap();
+    let _vm = daemon.ensure_vm();
+    plant(&project);
+    assert_eq!(daemon.client.stop(None, Some(&project)).unwrap(), 1);
+    assert!(is_empty(&project));
+    assert_eq!(check(&daemon.root), Vec::<String>::new());
+    let warnings = check(&project);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("moved to "), "{warnings:?}");
+
+    // What was there before the VM is the user's.
+    plant(&project);
+    let vm = daemon.ensure_vm();
+    let mut running = daemon
+        .client
+        .exec(&vm.vm_id, command("plant"), None)
+        .unwrap();
+    assert_eq!(next_output(&mut running).1, "planted");
+    assert_eq!(exit_code(&mut running), 0);
+    daemon.client.stop(None, None).unwrap();
+    assert_eq!(check(&project), Vec::<String>::new());
+    assert!(project.join(".git/config").exists());
+}
+
+/// They ignore what they do not know, so the VM may have access that it should
+/// not have.
+#[test]
+fn daemons_that_ignore_a_part_of_the_request_are_noticed() {
+    let socket = PathBuf::from(format!("/tmp/fend-ipc-old-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let requests = 3;
+    let old_daemon = thread::spawn(move || {
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: Request = ipc::read_message(&mut stream).unwrap();
+            let ready = serde_json::json!({
+                "kind": "vm_ready",
+                "vm_id": "vm-1",
+                "transport": GuestTransport::UnixBridge { socket_path: "/x.sock".into() },
+                "run_dir": "/x",
+                "booted": true,
+                "auth_token": TOKEN,
+                "egress_active": false,
+                "egress_port": null,
+            });
+            ipc::write_message(&mut stream, &ready).unwrap();
+        }
+    });
+
+    let client = DaemonClient::new(&socket, "/nonexistent");
+    let config = VmConfig {
+        project: "/".into(),
+        runtime_dir: "/".into(),
+        cache_dir: "/".into(),
+        tools_dir: "/".into(),
+        guest_workspace: "/workspace".to_string(),
+        cpus: 1,
+        memory_mib: 512,
+        network: NetworkMode::Off,
+        egress_policy: EgressPolicy::default(),
+        egress_proxy_sock: None,
+        ca_cert_path: None,
+        extra_bridges: Vec::new(),
+        storage_mode: StorageMode::DirectRw,
+        disk_mib: 0,
+        rootfs_path: None,
+        extra_shares: Vec::new(),
+        isolated: false,
+        epoch: 0,
+    };
+    client.ensure_vm(config.clone()).unwrap();
+    for config in [
+        VmConfig {
+            storage_mode: StorageMode::Staged,
+            ..config.clone()
+        },
+        VmConfig {
+            rootfs_path: Some("/root.img".into()),
+            ..config
+        },
+    ] {
+        let error = client.ensure_vm(config).unwrap_err();
+        assert!(
+            matches!(error, ClientError::OutdatedDaemon { .. }),
+            "{error}"
+        );
+    }
+    old_daemon.join().unwrap();
+    let _ = fs::remove_file(&socket);
 }
 
 #[test]

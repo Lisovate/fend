@@ -127,9 +127,18 @@ pub(crate) fn wait_readable<const N: usize>(
     fds: [libc::c_int; N],
     timeout: Option<Duration>,
 ) -> io::Result<[bool; N]> {
-    let mut poll_fds = fds.map(|fd| libc::pollfd {
+    wait_for(fds.map(|fd| (fd, libc::POLLIN)), timeout)
+}
+
+/// Wait until poll() reports one of the given events, a hangup or an error for
+/// any descriptor, at most for `timeout`.
+pub(crate) fn wait_for<const N: usize>(
+    fds: [(libc::c_int, libc::c_short); N],
+    timeout: Option<Duration>,
+) -> io::Result<[bool; N]> {
+    let mut poll_fds = fds.map(|(fd, events)| libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     });
     let timeout = timeout.map_or(-1, |timeout| {

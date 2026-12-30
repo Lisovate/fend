@@ -29,12 +29,16 @@ private func makeConfiguration(
     configuration.bootLoader = bootLoader
     configuration.cpuCount = config.cpus
     configuration.memorySize = config.memoryBytes
-    // The guest names disks in this order and expects the root filesystem at
-    // /dev/vda and the auth disk at /dev/vdb.
-    configuration.storageDevices = [
-        try blockDevice(config.rootfsPath, readOnly: false),
-        try blockDevice(config.authImgPath, readOnly: true),
+    // The guest names disks in this order and boots from /dev/vda. It finds the
+    // other disks by their identifiers.
+    var disks = [
+        try blockDevice(config.rootfsPath, identifier: "fend-root", readOnly: false),
+        try blockDevice(config.authImgPath, identifier: "fend-auth", readOnly: true),
     ]
+    if let dataDiskPath = config.dataDiskPath {
+        disks.append(try blockDevice(dataDiskPath, identifier: "fend-data", readOnly: false))
+    }
+    configuration.storageDevices = disks
     configuration.directorySharingDevices = config.shares.map { share in
         let device = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
         let directory = VZSharedDirectory(url: URL(fileURLWithPath: share.hostPath), readOnly: share.readOnly)
@@ -63,10 +67,17 @@ private func makeConfiguration(
     return configuration
 }
 
-private func blockDevice(_ path: String, readOnly: Bool) throws -> VZVirtioBlockDeviceConfiguration {
-    VZVirtioBlockDeviceConfiguration(
+/// The guest sees `identifier` as the disk's serial.
+private func blockDevice(
+    _ path: String, identifier: String, readOnly: Bool
+) throws -> VZVirtioBlockDeviceConfiguration {
+    let device = VZVirtioBlockDeviceConfiguration(
         attachment: try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: path), readOnly: readOnly)
     )
+    if #available(macOS 14.0, *) {
+        device.blockDeviceIdentifier = identifier
+    }
+    return device
 }
 
 // MARK: - Guest to host

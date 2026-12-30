@@ -17,13 +17,14 @@ use super::linux_qemu::LaunchPlan;
 use super::{RunningVmHandle, Share};
 use crate::auth;
 use crate::private_dir::ensure_private_dir;
+use crate::tools::SYSTEMD_SCOPE_ARGS;
 use crate::transport::GuestTransport;
 
 const QEMU_LABEL: &str = "qemu";
 const VIRTIOFSD_LABEL_PREFIX: &str = "virtiofsd-";
 
 /// How long the last output of a process may take to reach its log file.
-const LOG_COMPLETION_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const LOG_COMPLETION_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessIo {
@@ -37,7 +38,29 @@ pub struct ProcessSpec {
     pub label: String,
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Set in addition to the environment of this process.
+    pub env: Vec<(&'static str, PathBuf)>,
     pub io: ProcessIo,
+}
+
+impl ProcessSpec {
+    /// The same process in a systemd scope of its own, so that it is accounted
+    /// for by itself and does not end with the service or terminal fend was
+    /// started from. It keeps its PID: `systemd-run` becomes the program.
+    fn in_scope(self, systemd_run: Option<&Path>) -> Self {
+        let Some(systemd_run) = systemd_run else {
+            return self;
+        };
+        let mut args: Vec<String> = SYSTEMD_SCOPE_ARGS.map(str::to_string).into();
+        args.push("--".to_string());
+        args.push(self.program.display().to_string());
+        args.extend(self.args);
+        Self {
+            program: systemd_run.to_path_buf(),
+            args,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +105,9 @@ pub struct SupervisorOptions {
     /// How long QEMU has to stay up before a launch counts as successful.
     pub qemu_settle_time: Duration,
     pub qemu_io: ProcessIo,
+    /// Path of a `systemd-run` that can create scopes for this user. `None` runs
+    /// everything directly.
+    pub systemd_run: Option<PathBuf>,
 }
 
 impl Default for SupervisorOptions {
@@ -92,6 +118,7 @@ impl Default for SupervisorOptions {
             // Costs nothing in practice: the guest takes longer than this to boot.
             qemu_settle_time: Duration::from_millis(500),
             qemu_io: ProcessIo::Inherit,
+            systemd_run: None,
         }
     }
 }
@@ -210,6 +237,7 @@ impl ProcessSpawner for StdProcessSpawner {
     fn spawn(&mut self, spec: &ProcessSpec) -> io::Result<Self::Child> {
         let mut command = Command::new(&spec.program);
         command.args(&spec.args);
+        command.envs(spec.env.iter().map(|(name, value)| (name, value)));
 
         let log = match &spec.io {
             ProcessIo::Inherit => {
@@ -332,8 +360,10 @@ impl<S: ProcessSpawner> Supervisor<S> {
                 label: format!("{VIRTIOFSD_LABEL_PREFIX}{}", share.share.name),
                 program: program.into(),
                 args,
+                env: Vec::new(),
                 io: ProcessIo::Log(share.log.clone()),
-            };
+            }
+            .in_scope(self.options.systemd_run.as_deref());
             let mut child = self
                 .spawner
                 .spawn(&spec)
@@ -356,8 +386,12 @@ impl<S: ProcessSpawner> Supervisor<S> {
             label: QEMU_LABEL.to_string(),
             program: plan.qemu_program.clone(),
             args: plan.qemu_args.clone(),
+            // Where QEMU keeps the changes to the root filesystem, instead of in
+            // a directory that others use as well.
+            env: vec![("TMPDIR", plan.run_dir.clone())],
             io: self.options.qemu_io.clone(),
-        };
+        }
+        .in_scope(self.options.systemd_run.as_deref());
         let qemu = self
             .spawner
             .spawn(&qemu_spec)
@@ -485,11 +519,11 @@ pub(super) fn prepare_run_dir(run_dir: &Path, log_dir: &Path) -> Result<(), Supe
     })
 }
 
-/// Make sure that a shared directory exists. Only the workspace has to exist
-/// already: creating a mistyped project directory would hide the mistake.
+/// Make sure that a shared directory exists. Those that the user names have to
+/// exist already: creating a mistyped directory would hide the mistake.
 pub(super) fn prepare_share_source(share: &Share) -> Result<(), SupervisorError> {
-    if share.name == "workspace" {
-        return require_existing_directory(share.name, &share.source);
+    if share.name == "workspace" || share.is_extra {
+        return require_existing_directory(&share.name, &share.source);
     }
 
     fs::create_dir_all(&share.source).map_err(|source| {
@@ -682,7 +716,8 @@ mod orphans {
     }
 
     /// Whether `/proc/<pid>/cmdline` shows `program` running, either directly or
-    /// through the `unshare` wrapper. False for exited and zombie processes.
+    /// through the `systemd-run` or `unshare` wrapper. False for exited and
+    /// zombie processes.
     fn pid_runs_program(pid: u32, program: &str) -> bool {
         fs::read(format!("/proc/{pid}/cmdline"))
             .is_ok_and(|cmdline| cmdline_runs_program(&cmdline, program))
@@ -693,7 +728,7 @@ mod orphans {
             .split(|byte| *byte == 0)
             .map(|arg| arg.rsplit(|byte| *byte == b'/').next().unwrap_or(arg));
         match names.next() {
-            Some(b"unshare") => names.any(|name| name == program.as_bytes()),
+            Some(b"unshare" | b"systemd-run") => names.any(|name| name == program.as_bytes()),
             Some(name) => name == program.as_bytes(),
             None => false,
         }
@@ -815,6 +850,11 @@ mod orphans {
                 ("vim\0qemu-system-x86_64\0", "qemu-system-x86_64", false),
                 ("unshare\0-r\0--\0/usr/lib/virtiofsd\0", "virtiofsd", true),
                 ("/usr/lib/virtiofsd\0--socket-path=/x\0", "virtiofsd", true),
+                (
+                    "systemd-run\0--user\0--\0unshare\0-r\0--\0/usr/lib/virtiofsd\0",
+                    "virtiofsd",
+                    true,
+                ),
                 ("", "virtiofsd", false),
             ] {
                 assert_eq!(
@@ -836,7 +876,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::super::linux_qemu::{build_launch_plan, HostTools};
-    use super::super::tests::sample_request;
+    use super::super::tests::{extra_share, sample_request};
     use super::*;
     use crate::tools::ResolvedVirtiofsd;
 
@@ -891,11 +931,62 @@ mod tests {
         );
         assert!(matches!(state.calls[0].io, ProcessIo::Log(_)));
         assert!(matches!(state.calls[3].io, ProcessIo::Inherit));
+        // The changes to the root filesystem stay in the run directory.
+        assert_eq!(state.calls[3].env, [("TMPDIR", plan.run_dir.clone())]);
         assert!(state.children.iter().all(|child| child.borrow().killed));
         assert!(state.children.iter().all(|child| child.borrow().waited));
         assert!(!plan.shares[0].socket.exists());
         assert!(!plan.auth_image.exists());
         assert!(!plan.run_dir.join("qemu.pid").exists());
+    }
+
+    #[test]
+    fn processes_get_scopes_where_systemd_can_create_them() {
+        let temp = TestDir::new("scope");
+        let plan = sample_plan(temp.path());
+        let spawner = FakeSpawner::new().with_socket_creation(true);
+        let state = spawner.state.clone();
+        let options = SupervisorOptions {
+            systemd_run: Some("/usr/bin/systemd-run".into()),
+            ..fast_options()
+        };
+        let _vm = Supervisor::with_spawner(spawner, options)
+            .launch_plan(&plan)
+            .unwrap();
+
+        let state = state.borrow();
+        assert_eq!(state.calls.len(), 4);
+        let scope = ["--user", "--scope", "--quiet", "--collect", "--"];
+        for call in &state.calls {
+            assert_eq!(call.program, Path::new("/usr/bin/systemd-run"));
+            assert_eq!(call.args[..5], scope);
+        }
+        assert_eq!(state.calls[0].args[5], "virtiofsd");
+        let qemu = &state.calls[3];
+        assert_eq!(qemu.args[5], "/usr/bin/qemu-system-x86_64");
+        assert_eq!(qemu.args[6..], plan.qemu_args);
+        assert_eq!(qemu.label, "qemu");
+        assert_eq!(qemu.env, [("TMPDIR", plan.run_dir.clone())]);
+    }
+
+    #[test]
+    fn missing_extra_shares_are_refused_instead_of_created() {
+        let temp = TestDir::new("extra-share");
+        let missing = temp.path().join("docs");
+        let mut request = sample_request(temp.path());
+        fs::create_dir_all(&request.project).unwrap();
+        request.extra_shares = vec![extra_share("docs", missing.to_str().unwrap())];
+        let plan = build_launch_plan(&request, sample_tools()).unwrap();
+        let spawner = FakeSpawner::new().with_socket_creation(true);
+        let state = spawner.state.clone();
+
+        let error = Supervisor::with_spawner(spawner, fast_options())
+            .launch_plan(&plan)
+            .unwrap_err();
+
+        assert!(matches!(error, SupervisorError::ShareSourceMissing { .. }));
+        assert!(state.borrow().calls.is_empty());
+        assert!(!missing.exists());
     }
 
     #[test]
@@ -1099,6 +1190,7 @@ mod tests {
                 label: "test".to_string(),
                 program: "sh".into(),
                 args: vec!["-c".to_string(), script.to_string()],
+                env: vec![("FEND_TEST_DIR", "/some/dir".into())],
                 io: ProcessIo::Log(log.to_path_buf()),
             })
             .unwrap()
@@ -1120,6 +1212,14 @@ mod tests {
 
         assert_eq!(status, ProcessExit { code: Some(3) });
         assert_eq!(fs::read_to_string(&log).unwrap(), "out\nerr\n");
+    }
+
+    #[test]
+    fn processes_get_the_requested_environment() {
+        let temp = TestDir::new("env");
+        let log = temp.path().join("test.log");
+        spawn_logged(&log, "echo $FEND_TEST_DIR").wait().unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "/some/dir\n");
     }
 
     #[test]
@@ -1156,11 +1256,14 @@ mod tests {
     fn sample_plan(root: &Path) -> LaunchPlan {
         let request = sample_request(root);
         fs::create_dir_all(&request.project).unwrap();
-        let tools = HostTools {
+        build_launch_plan(&request, sample_tools()).unwrap()
+    }
+
+    fn sample_tools() -> HostTools {
+        HostTools {
             qemu: "/usr/bin/qemu-system-x86_64".into(),
             virtiofsd: ResolvedVirtiofsd::direct("virtiofsd"),
-        };
-        build_launch_plan(&request, tools).unwrap()
+        }
     }
 
     fn fast_options() -> SupervisorOptions {
@@ -1169,6 +1272,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             qemu_settle_time: Duration::ZERO,
             qemu_io: ProcessIo::Inherit,
+            systemd_run: None,
         }
     }
 

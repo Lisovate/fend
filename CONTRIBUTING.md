@@ -13,35 +13,48 @@ so we can discuss the direction before you spend time building it.
 - Xcode 15+ for `fend-vz-helper`, the small Swift program that runs VMs with
   Virtualization.framework
 - Rust stable, for the CLI, the daemon and the guest agent
-- Rust target: `aarch64-unknown-linux-musl`
-- Docker — **contributors only**, for building the guest rootfs image
-  locally via `fend setup --build-from-source`. End users never need
-  Docker; they get a prebuilt runtime bundle from GitHub Releases.
+- Rust target: `aarch64-unknown-linux-musl` on macOS,
+  `x86_64-unknown-linux-musl` on Linux
+- Docker — **contributors only**, for building the guest runtime locally.
+  End users never need Docker; they get a prebuilt runtime bundle from
+  GitHub Releases.
 
 Install the Rust target with:
 
 ```bash
-rustup target add aarch64-unknown-linux-musl
+rustup target add aarch64-unknown-linux-musl   # macOS
+rustup target add x86_64-unknown-linux-musl    # Linux
 ```
 
 ## Building the guest runtime locally
 
-The release pipeline publishes a `fend-runtime-darwin-arm64-v<VERSION>.tar.xz`
-asset to GitHub Releases for every tag, and the notarized `fend` binary
-auto-fetches + SHA-verifies that asset on first run. When you're working
-from a source tree the baked SHA is the empty-string `dev` placeholder, so
-the prebuilt path is intentionally disabled.
+The release pipeline publishes a `fend-runtime-<target>-v<VERSION>.tar.xz`
+asset to GitHub Releases for every tag and target (`darwin-arm64` and
+`linux-x86_64`), and the released `fend` auto-fetches + SHA-verifies the one
+for its platform on first run. When you're working from a source tree the
+baked SHA is the empty-string `dev` placeholder, so the prebuilt path is
+intentionally disabled.
 
-Two options for getting a runtime in your dev checkout:
+To get a runtime in your dev checkout, build `fendd` (see
+[Building](#building)) and then the runtime. This downloads the Ubuntu cloud
+kernel, builds the initrd, and builds the root filesystem with Docker:
 
-1. Build `fendd` (see [Building](#building)), then run
-   `fend setup --build-from-source`. This invokes
-   `scripts/prepare-macos-runtime.sh`, which downloads the Ubuntu cloud
-   kernel, builds the initramfs, and produces `~/.fend/runtime/` from
-   scratch via Docker. Slow (~5–10 min) and needs Docker, but is the
-   only way to test boot/runtime changes without cutting a release.
-2. Set `FEND_DEV=1` and copy a runtime directory built elsewhere. Useful
-   when iterating on the host code and the guest image hasn't changed.
+```bash
+export FEND_RUNTIME_DIR="$HOME/.fend/runtime/dev"
+./scripts/prepare-linux-runtime.sh    # Linux
+./scripts/prepare-macos-runtime.sh    # macOS
+```
+
+`fend` uses that runtime as long as `FEND_RUNTIME_DIR` is set.
+
+The initrd contains `fendd` and the kernel modules, so the root filesystem
+can be any Linux image. `scripts/oci-to-rootfs.sh` makes one from a container
+image:
+
+```bash
+./scripts/oci-to-rootfs.sh python:3.13-slim python.img
+fend --rootfs python.img python3 --version
+```
 
 The runtime must come from the same source tree as the host code: `fendd`
 and the host authenticate each other with a per-boot token, and a runtime
@@ -51,8 +64,8 @@ built before that change will not boot.
 (FEND_DEV=1)" in the contributor-tools section when it detects either
 of these, and softens Docker/Rust warnings accordingly.
 
-`crates/fend-core/src/runtime_manifest.rs` must stay committed as the
-`dev` placeholder. `release.yml` generates the real one with
+The files in `crates/fend-core/src/runtime_bundle/` must stay committed as
+`dev` placeholders. `release.yml` generates the real one for each target with
 `scripts/write-runtime-manifest.sh`, and `scripts/check-versions.sh` fails if
 a generated copy is committed. If you change its items, update the
 generator too; CI builds the workspace against both.
@@ -91,6 +104,14 @@ Host workspace (`fend`, `fend-daemon`, `fend-core`, `fend-audit`):
 ```bash
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+```
+
+Real VMs, which the command above skips. This needs a guest runtime in
+`FEND_RUNTIME_DIR` and, on macOS, a signed helper in `FEND_VZ_HELPER`:
+
+```bash
+FEND_REAL_VM_TESTS=1 cargo test --locked -p fend-core --test real_vm -- \
+  --test-threads=1 --nocapture
 ```
 
 macOS VM helper:
