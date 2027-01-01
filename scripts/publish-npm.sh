@@ -4,7 +4,7 @@
 #
 # Examples:
 #   ./scripts/publish-npm.sh --platform linux-x64 --dry-run
-#   ./scripts/publish-npm.sh --platform linux-x64 --tag alpha
+#   ./scripts/publish-npm.sh --platform darwin-arm64 --tag alpha
 
 set -euo pipefail
 
@@ -30,6 +30,7 @@ options:
   -h, --help            Show this help.
 
 Publishes the platform package first, then @fendsh/cli.
+linux-x64 only supports --dry-run until its runtime bundle ships.
 EOF
 }
 
@@ -73,6 +74,13 @@ case "${PLATFORM}" in
         exit 1
         ;;
 esac
+
+# Same pause as in .github/workflows/release.yml.
+if [ "${PLATFORM}" = "linux-x64" ] && [ "${DRY_RUN}" -eq 0 ]; then
+    echo "fend: publishing @fendsh/cli-linux-x64 is paused until its runtime bundle ships" >&2
+    echo "  use --dry-run to check the package contents" >&2
+    exit 1
+fi
 
 ./scripts/pack-npm.sh --platform "${PLATFORM}" >/dev/null
 

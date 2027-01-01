@@ -1,0 +1,16 @@
+[package]
+name = "fend-cli"
+version = "0.1.0-alpha.2"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "fend"
+path = "src/main.rs"
+
+[dependencies]
+fend-audit = { path = "../fend-audit" }
+fend-core = { path = "../fend-core" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

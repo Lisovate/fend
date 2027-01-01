@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build the macOS arm64 fend binary, sign with Developer ID, notarize,
-# and stage it into the platform package for npm publishing.
+# Build the macOS arm64 binaries (fend, fend-daemon and fend-vz-helper), sign
+# with Developer ID, notarize, and stage them into the platform package for
+# npm publishing.
 #
 # Default flow assumes:
 #   - Developer ID Application identity in the login Keychain
@@ -30,22 +31,45 @@ if [ "$ARCH" != "arm64" ]; then
     exit 1
 fi
 
-# Build release
-swift build -c release --package-path swift
+HELPER_DIR="macos/fend-vz-helper"
+ENTITLEMENTS="$HELPER_DIR/entitlements.plist"
 
-PLATFORM_DIR="packages/cli-darwin-arm64/bin"
-mkdir -p "$PLATFORM_DIR"
-cp swift/.build/release/fend "$PLATFORM_DIR/fend"
-chmod +x "$PLATFORM_DIR/fend"
-BINARY="$PLATFORM_DIR/fend"
-ENTITLEMENTS="swift/fend.entitlements"
+# Build release
+cargo build --release -p fend-cli -p fend-daemon
+swift build -c release --package-path "$HELPER_DIR"
+
+# fend starts the fend-daemon that sits next to it, and both look for
+# fend-vz-helper there.
+BIN_DIR="packages/cli-darwin-arm64/bin"
+mkdir -p "$BIN_DIR"
+cp target/release/fend "$BIN_DIR/fend"
+cp target/release/fend-daemon "$BIN_DIR/fend-daemon"
+cp "$HELPER_DIR/.build/release/fend-vz-helper" "$BIN_DIR/fend-vz-helper"
+chmod +x "$BIN_DIR/fend" "$BIN_DIR/fend-daemon" "$BIN_DIR/fend-vz-helper"
+
+# Sign every staged binary, passing "$@" to codesign. Only fend-vz-helper uses
+# Virtualization.framework, so only it gets the entitlement.
+sign_binaries() {
+    codesign --force "$@" "$BIN_DIR/fend"
+    codesign --force "$@" "$BIN_DIR/fend-daemon"
+    codesign --force "$@" --entitlements "$ENTITLEMENTS" "$BIN_DIR/fend-vz-helper"
+    for name in fend fend-daemon fend-vz-helper; do
+        codesign --verify --strict "$BIN_DIR/$name"
+    done
+}
+
+print_binaries() {
+    for name in fend fend-daemon fend-vz-helper; do
+        echo "  $BIN_DIR/$name ($(du -h "$BIN_DIR/$name" | cut -f1))"
+    done
+}
 
 # ── Ad-hoc shortcut for local dev ───────────────────────────────────
 if [ "${FEND_AD_HOC:-0}" = "1" ]; then
     echo "fend: ad-hoc signing (local dev — will not run on other Macs)"
-    codesign --force --sign - --entitlements "$ENTITLEMENTS" "$BINARY"
-    SIZE=$(du -h "$BINARY" | cut -f1)
-    echo "fend: ad-hoc-signed binary → $BINARY ($SIZE)"
+    sign_binaries --sign -
+    echo "fend: ad-hoc-signed binaries:"
+    print_binaries
     exit 0
 fi
 
@@ -73,40 +97,33 @@ fi
 
 # ── Sign ─────────────────────────────────────────────────────────────
 echo "fend: signing with: $SIGN_IDENTITY"
-codesign --force \
-    --sign "$SIGN_IDENTITY" \
-    --entitlements "$ENTITLEMENTS" \
-    --options runtime \
-    --timestamp \
-    "$BINARY"
-
-codesign --verify --strict "$BINARY"
+sign_binaries --sign "$SIGN_IDENTITY" --options runtime --timestamp
 
 if [ "${FEND_SKIP_NOTARIZE:-0}" = "1" ]; then
-    SIZE=$(du -h "$BINARY" | cut -f1)
     echo ""
-    echo "fend: Developer ID signed (notarization skipped) → $BINARY ($SIZE)"
+    echo "fend: Developer ID signed (notarization skipped):"
+    print_binaries
     echo "  Will not pass Gatekeeper on end-user Macs until notarized."
     exit 0
 fi
 
 # ── Notarize ─────────────────────────────────────────────────────────
-# Bare CLI binaries can't be stapled. Apple's notary database records the
+# Bare CLI binaries can't be stapled. Apple's notary database records each
 # signed binary's hash; Gatekeeper checks online on first launch.
 NOTARYTOOL_PROFILE="${FEND_NOTARYTOOL_PROFILE:-fend-notarytool}"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 ZIP_PATH="$TMPDIR/fend.zip"
-ditto -c -k --keepParent "$BINARY" "$ZIP_PATH"
+ditto -c -k --keepParent "$BIN_DIR" "$ZIP_PATH"
 
 echo "fend: submitting to Apple notary (typically 1-5 min)..."
 xcrun notarytool submit "$ZIP_PATH" \
     --keychain-profile "$NOTARYTOOL_PROFILE" \
     --wait
 
-SIZE=$(du -h "$BINARY" | cut -f1)
 echo ""
-echo "fend: signed + notarized binary → $BINARY ($SIZE)"
+echo "fend: signed + notarized binaries:"
+print_binaries
 echo ""
-echo "  Codesign:     codesign -dv $BINARY"
+echo "  Codesign:     codesign -dv $BIN_DIR/fend"
 echo "  Quick check:  node bin/fend.js --version"

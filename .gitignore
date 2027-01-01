@@ -29,7 +29,7 @@ npm-debug.log*
 # Swift build artifacts
 .build/
 *.xcodeproj/
-swift/Package.resolved
+macos/fend-vz-helper/Package.resolved
 
 # Rust build artifacts
 target/
@@ -48,6 +48,8 @@ coverage/
 # Built native binaries staged for npm publish
 # (produced by scripts/build-binary.sh, scripts/build-linux-binary.sh)
 packages/*/bin/fend
+packages/*/bin/fend-daemon
+packages/*/bin/fend-vz-helper
 packages/*/libexec/fendd
 
 # Local Fend state

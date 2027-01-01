@@ -1,110 +1,109 @@
+use crate::auth;
 use crate::protocol::VSOCK_PORT_FORWARD;
-use crate::vsock::VsockListener;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use crate::server::{self, ConnectionLimit, MAX_CONCURRENT_CONNECTIONS};
+use crate::vsock::VsockStream;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 
-/// Start the port-forward data listener on vsock port 1026.
-/// Each connection: read 2-byte port header (BE u16), connect to
-/// localhost:<port> inside VM, relay bidirectionally.
+static FORWARD_CONNECTIONS: ConnectionLimit = ConnectionLimit::new(MAX_CONCURRENT_CONNECTIONS);
+
+/// Start the port-forward listener on vsock port 1026.
+/// Each connection sends the auth token and a big-endian u16 port, then is
+/// relayed to that port on the guest's loopback interface.
 pub fn start() {
-    std::thread::spawn(|| {
-        let listener = match VsockListener::bind(VSOCK_PORT_FORWARD) {
-            Ok(l) => {
-                eprintln!(
-                    "fendd: port forward listening on vsock port {}",
-                    VSOCK_PORT_FORWARD
-                );
-                l
-            }
-            Err(e) => {
-                eprintln!("fendd: port forward bind failed: {}", e);
-                return;
-            }
-        };
-
-        loop {
-            match listener.accept() {
-                Ok(conn) => {
-                    std::thread::spawn(move || handle_forward(conn));
-                }
-                Err(e) => {
-                    eprintln!("fendd: port forward accept error: {}", e);
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
-        }
-    });
+    server::start_background(
+        VSOCK_PORT_FORWARD,
+        "port forward",
+        &FORWARD_CONNECTIONS,
+        |conn, _guard| handle_forward(conn),
+    );
 }
 
-fn handle_forward(mut vsock: crate::vsock::VsockStream) {
-    // Read 2-byte port header (big-endian u16)
-    let mut port_buf = [0u8; 2];
-    if vsock.read_exact(&mut port_buf).is_err() {
-        return;
-    }
-    let target_port = u16::from_be_bytes(port_buf);
-
-    eprintln!("fendd: forwarding to localhost:{}", target_port);
-
-    // Connect to localhost:<port> inside the VM
-    let tcp = match TcpStream::connect(("127.0.0.1", target_port)) {
-        Ok(s) => s,
+fn handle_forward(mut vsock: VsockStream) {
+    let port = match read_target_port(&mut vsock) {
+        Ok(port) => port,
         Err(e) => {
-            eprintln!(
-                "fendd: forward connect to port {} failed: {}",
-                target_port, e
-            );
+            eprintln!("fendd: port forward handshake failed: {}", e);
             return;
         }
     };
 
-    // Bidirectional relay
-    relay(vsock, tcp);
+    eprintln!("fendd: forwarding to localhost:{}", port);
+
+    let result = TcpStream::connect(("127.0.0.1", port)).and_then(|tcp| relay(vsock, tcp));
+    if let Err(e) = result {
+        eprintln!("fendd: forward to port {} failed: {}", port, e);
+    }
 }
 
-/// Relay data bidirectionally between two streams until either side closes.
-fn relay(mut a: crate::vsock::VsockStream, tcp: TcpStream) {
-    let mut a2 = match a.try_clone() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let mut tcp_read = match tcp.try_clone() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let mut tcp_write = tcp;
+fn read_target_port(vsock: &mut VsockStream) -> io::Result<u16> {
+    vsock.set_read_timeout(Some(auth::HANDSHAKE_TIMEOUT))?;
+    let port = auth::verify_raw_auth(vsock)?;
+    vsock.set_read_timeout(None)?;
+    Ok(port)
+}
 
-    // vsock → TCP
-    let t1 = std::thread::spawn(move || {
-        let mut buf = [0u8; 16384];
-        loop {
-            match a.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tcp_write.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        tcp_write.shutdown(std::net::Shutdown::Write).ok();
+/// Relay data in both directions, propagating end-of-stream each way.
+pub fn relay(mut vsock_read: VsockStream, mut tcp_write: TcpStream) -> io::Result<()> {
+    let mut vsock_write = vsock_read.try_clone()?;
+    let mut tcp_read = tcp_write.try_clone()?;
+
+    let to_vsock = std::thread::spawn(move || {
+        copy(&mut tcp_read, &mut vsock_write);
+        vsock_write.shutdown_write().ok();
     });
 
-    // TCP → vsock
-    let t2 = std::thread::spawn(move || {
-        let mut buf = [0u8; 16384];
-        loop {
-            match tcp_read.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if a2.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
+    copy(&mut vsock_read, &mut tcp_write);
+    tcp_write.shutdown(Shutdown::Write).ok();
+
+    to_vsock.join().ok();
+    Ok(())
+}
+
+/// Copy until end-of-stream or an error on either side.
+fn copy(reader: &mut impl Read, writer: &mut impl Write) {
+    let mut buf = [0u8; 16384];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).is_err() {
+                    break;
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-    });
+    }
+}
 
-    t1.join().ok();
-    t2.join().ok();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn relay_forwards_data_and_guest_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut service, _) = listener.accept().unwrap();
+        let (mut host, guest) = VsockStream::pair();
+        let relay = std::thread::spawn(move || super::relay(guest, tcp).unwrap());
+
+        host.write_all(b"ping").unwrap();
+        let mut request = [0u8; 4];
+        service.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"ping");
+
+        service.write_all(b"pong").unwrap();
+        drop(service);
+
+        // The host must see EOF while its own side of the connection is open.
+        let mut response = Vec::new();
+        host.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"pong");
+
+        drop(host);
+        relay.join().unwrap();
+    }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the Linux x64 fend host binary + fendd guest agent inside a Docker
-# container. Lets you stage the npm platform package on any host (including
+# Build the Linux x64 fend and fend-daemon host binaries + fendd guest agent
+# inside a Docker container. Lets you stage the npm platform package on any host (including
 # macOS, where scripts/build-linux-binary.sh refuses to run natively).
 #
 # Uses Docker named volumes for cargo's target/ dirs to keep host-side
@@ -31,10 +31,14 @@ if [ "$(uname -m)" = "arm64" ]; then
 fi
 echo ""
 
+# Docker would create missing mount points as root, which breaks later host
+# builds.
+mkdir -p target fendd/target
+
 docker run --rm \
     --platform=linux/amd64 \
     -v "$PWD":/work \
-    -v fend-docker-linux-target:/work/linux/target \
+    -v fend-docker-workspace-target:/work/target \
     -v fend-docker-fendd-target:/work/fendd/target \
     -w /work \
     "${RUST_IMAGE}" \
@@ -48,11 +52,13 @@ docker run --rm \
 
 echo ""
 echo "fend: Linux binaries staged → packages/cli-linux-x64/"
-echo "  bin/fend       $(du -h packages/cli-linux-x64/bin/fend | cut -f1)"
-echo "  libexec/fendd  $(du -h packages/cli-linux-x64/libexec/fendd | cut -f1)"
+echo "  bin/fend         $(du -h packages/cli-linux-x64/bin/fend | cut -f1)"
+echo "  bin/fend-daemon  $(du -h packages/cli-linux-x64/bin/fend-daemon | cut -f1)"
+echo "  libexec/fendd    $(du -h packages/cli-linux-x64/libexec/fendd | cut -f1)"
 echo ""
 echo "  Verify the binaries are statically linked Linux ELFs:"
 echo "    file packages/cli-linux-x64/bin/fend"
+echo "    file packages/cli-linux-x64/bin/fend-daemon"
 echo "    file packages/cli-linux-x64/libexec/fendd"
 echo ""
 echo "  Then dry-run the npm publish:"

@@ -10,111 +10,236 @@ permissions:
   contents: read
 
 jobs:
-  swift:
-    name: swift
-    runs-on: macos-14
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Swift
-        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2.4.0
-        with:
-          swift-version: "5.10"
-
-      - name: Build
-        run: swift build --package-path swift
-
-      - name: Test
-        run: swift test --package-path swift
-
-  rust-fendd:
-    name: rust-fendd
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: fendd
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-          targets: aarch64-unknown-linux-musl
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          workspaces: |
-            fendd -> target
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Lint
-        run: cargo clippy -- -D warnings
-
-      - name: Build release guest agent
-        run: cargo build --release --target aarch64-unknown-linux-musl
-
-  rust-linux:
-    name: rust-linux
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: linux
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          workspaces: |
-            linux -> target
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Lint
-        run: cargo clippy -- -D warnings
-
-      - name: Test
-        run: cargo test
-
-  shellcheck:
-    name: shellcheck
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Install shellcheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
-
-      - name: Lint shell scripts
-        run: shellcheck scripts/*.sh
-
-  check-versions:
-    name: check-versions
+  # The host workspace, the guest agent and the scripts.
+  linux:
+    name: linux
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
-          node-version: '20'
+          node-version: '24'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: |
+            . -> target
+            fendd -> target
+
+      # `bash -n` only reads its first argument, hence the loop.
+      - name: Check shell script syntax
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Lint shell scripts
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck scripts/*.sh
 
       - name: Verify every version source matches root package.json
         run: ./scripts/check-versions.sh
+
+      - name: Smoke test write-runtime-manifest.sh
+        run: bash scripts/test-write-runtime-manifest.sh
+
+      - name: Workspace - check formatting
+        run: cargo fmt --all --check
+
+      - name: Workspace - lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Workspace - test
+        run: cargo test --locked --workspace
+
+      - name: fendd - check formatting
+        working-directory: fendd
+        run: cargo fmt --check
+
+      - name: fendd - lint
+        working-directory: fendd
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: fendd - test
+        working-directory: fendd
+        run: cargo test --locked --all-features
+
+      # release.yml replaces the dev placeholder with this generated file.
+      - name: Workspace - check with a generated runtime manifest
+        run: |
+          set -euo pipefail
+          VERSION="0.0.0-ci"
+          bash scripts/write-runtime-manifest.sh \
+            --target linux-x86_64 \
+            --version "$VERSION" \
+            --bundle "fend-runtime-linux-x86_64-v${VERSION}.tar.xz" \
+            --sha256 "$(printf '0%.0s' {1..64})" \
+            --manifest-sha256 "$(printf '1%.0s' {1..64})"
+          cargo check --locked --workspace
+          cargo test --locked -p fend-core --lib \
+            this_binary_only_knows_the_runtime_for_its_platform
+          git checkout -- crates/fend-core/src/runtime_bundle/linux_x86_64.rs
+
+      - name: fendd - build release guest agents
+        working-directory: fendd
+        run: |
+          set -euo pipefail
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            cargo build --release --locked --target "$target"
+          done
+
+      # Its initrd and root filesystem are built like those in release.yml.
+      - name: Build a Linux guest runtime
+        run: |
+          bash scripts/prepare-linux-runtime.sh --output-dir "$RUNNER_TEMP/runtime"
+
+      # An image without anything from fend. fendd powers off right after its
+      # start, because the host's authentication disk is missing.
+      - name: Boot fendd in the runtime and in a stock Alpine image
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          cd "$RUNNER_TEMP"
+          bash "$GITHUB_WORKSPACE/scripts/oci-to-rootfs.sh" alpine:3.21 alpine.img
+          for rootfs in runtime/rootfs.img alpine.img; do
+            echo "::group::$rootfs"
+            timeout 300 qemu-system-x86_64 -nodefaults -machine q35 -cpu max -m 1024 \
+              -kernel runtime/vmlinuz -initrd runtime/initrd \
+              -append "console=ttyS0 root=/dev/vda rw panic=-1" \
+              -drive "file=$rootfs,if=none,id=fend-root,format=raw,snapshot=on" \
+              -device virtio-blk-pci,drive=fend-root,serial=fend-root \
+              -display none -serial stdio -no-reboot < /dev/null | tee boot.log
+            echo "::endgroup::"
+            grep -qF "fendd: starting (pid 1)" boot.log
+          done
+
+  # Real VMs with KVM, and commands in them that try to get out.
+  linux-kvm-e2e:
+    name: linux-kvm-e2e
+    # Has the subordinate IDs, AppArmor and vsock that the steps below set up.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # First, as everything else would be in vain without it.
+      - name: Get access to KVM and vsock
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::This runner has no /dev/kvm, so it cannot run the VMs"
+            exit 1
+          fi
+          sudo modprobe vhost_vsock
+          sudo chmod 0666 /dev/kvm /dev/vhost-vsock
+
+      # For virtiofsd, which runs in a user namespace instead of as root.
+      - name: Allow user namespaces with subordinate IDs
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          user="$(id -un)"
+          grep -q "^$user:" /etc/subuid || sudo usermod --add-subuids 100000-165535 "$user"
+          grep -q "^$user:" /etc/subgid || sudo usermod --add-subgids 100000-165535 "$user"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: |
+            . -> target
+            fendd -> target
+
+      # Ubuntu 24.04 has virtiofsd 1.10, and fend needs its newer ID translation.
+      - name: Install QEMU and virtiofsd
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libcap-ng-dev libseccomp-dev qemu-system-x86 uidmap
+          cargo install virtiofsd --version 1.13.3 --locked --root "$RUNNER_TEMP/virtiofsd"
+          echo "FEND_VIRTIOFSD=$RUNNER_TEMP/virtiofsd/bin/virtiofsd" >> "$GITHUB_ENV"
+
+      - name: fendd - build the release guest agent
+        working-directory: fendd
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Build a Linux guest runtime
+        run: |
+          bash scripts/prepare-linux-runtime.sh --output-dir "$RUNNER_TEMP/runtime"
+
+      - name: Test real VMs
+        env:
+          FEND_REAL_VM_TESTS: '1'
+        run: |
+          FEND_RUNTIME_DIR="$RUNNER_TEMP/runtime" \
+            cargo test --locked -p fend-core --test real_vm -- --test-threads=1 --nocapture
+
+  # The host workspace on macOS, and the Virtualization.framework helper.
+  macos:
+    name: macos
+    # Uses the Swift from the image's default Xcode, like release.yml.
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Workspace - lint
+        run: cargo clippy --locked --workspace --all-targets
+
+      - name: Workspace - test
+        run: cargo test --locked --workspace
+
+      - name: fend-vz-helper - build
+        working-directory: macos/fend-vz-helper
+        run: swift build -c release
+
+      - name: fend-vz-helper - test
+        working-directory: macos/fend-vz-helper
+        run: swift test
+
+      # release.yml replaces the dev placeholder with this generated file.
+      - name: Workspace - check with a generated runtime manifest
+        run: |
+          set -euo pipefail
+          VERSION="0.0.0-ci"
+          bash scripts/write-runtime-manifest.sh \
+            --target darwin-arm64 \
+            --version "$VERSION" \
+            --bundle "fend-runtime-darwin-arm64-v${VERSION}.tar.xz" \
+            --sha256 "$(printf '0%.0s' {1..64})" \
+            --manifest-sha256 "$(printf '1%.0s' {1..64})"
+          cargo check --locked --workspace
+          cargo test --locked -p fend-core --lib \
+            this_binary_only_knows_the_runtime_for_its_platform
+          git checkout -- crates/fend-core/src/runtime_bundle/darwin_arm64.rs

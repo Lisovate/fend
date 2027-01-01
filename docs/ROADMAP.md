@@ -1,48 +1,84 @@
 # Roadmap
 
-Fend is in the first public alpha phase.
+Fend is in alpha. The version on npm, `0.1.0-alpha.2`, has the old architecture and
+is for macOS only. The code in this repository has been rebuilt since then, in four
+steps, and will be released as v0.1.0.
 
-## Current focus
+## Done
 
-- macOS Apple Silicon public alpha polish
-- proper npm distribution
-- Developer ID signing and Apple notarization
-- end-to-end soak on real projects
+### Step 1: containment
 
-## Next up
+- Fixes for the most serious security problems in the guest agent, both host
+  implementations and CI
+- A token for each boot, which every connection to the guest agent needs
+- Runtime bundles that are checked against built-in SHA-256 hashes
 
-### macOS Intel
+### Step 2: one core
 
-- Evaluate the support cost versus demand
-- Reuse as much of the current Swift/Virtualization framework path as possible
+- One Rust workspace for Linux and macOS, instead of a Swift and a Rust
+  implementation
+- A small Swift helper without dependencies for Virtualization.framework
+- One daemon protocol, version 3, for `fend` and other clients
+- Three direct Rust dependencies: `serde`, `serde_json` and `libc`
 
-### Linux
+### Step 3: network and policies
 
-- Keep the product shape aligned with macOS: one command, one project VM,
-  project directory mounted in, secrets outside the VM, and per-command network
-  policy
-- The Linux host implementation lives in Rust under `linux/`
-- The Linux path already has a validated QEMU/KVM spike, disposable
-  `fend <command>`, first-run runtime bootstrap, working `npm run dev` port
-  forwarding, and local npm package verification
-- It is not yet published or supported as a release
-- Follow the full Linux productization plan in
-  [docs/linux-backend.md](./linux-backend.md)
+- No network card by default. The only way out is a proxy on the host
+- Policies of the organisation and the user as limits, which the daemon enforces
+- Approval of a project's network requests, tied to the content of `.fend.toml`
 
-### Windows
+### Step 4: storage, runtimes and release
 
-- Investigate a WSL2-backed path first
-- Do not commit to a native Windows hypervisor backend until the product shape
-  is proven
+- Storage modes `direct-rw` with quarantine, `persistent-disk` and `staged`, with
+  `fend diff` and `fend apply`
+- `fendd` starts from the initrd, so any Linux image can be the root filesystem
+  (`--rootfs`)
+- Runtime bundles for Linux and macOS from the same scripts
+- Tests that attack real VMs from the inside, in CI on Linux
+- A release workflow that signs and notarizes the macOS binaries
+- New documentation
 
-## Longer-term ideas
+## Next: v0.1.0
 
-- AI-assisted package review via `agent-ws`
-- macOS app with a secrets vault and dashboard
-- IDE integration
+- Test signing and notarization with a dry run of the release workflow
+- Run the real VM tests on Apple Silicon by hand, since CI only runs them on Linux
+- Use fend on real projects for a while, on both platforms
+- Publish for macOS on Apple Silicon to npm, and for Linux x86_64 on GitHub
 
-## Roadmap notes
+[RELEASING.md](./RELEASING.md) has the release process.
 
-- Roadmap items are directional, not promises
-- Alpha feedback should shape priority, especially around platform support and
-  real-project workflows
+## After that
+
+### Veltic hostd integration
+
+Let Veltic's hostd run its workloads in fend's VMs. The daemon already accepts
+other clients on its socket and applies the policies to them. What else is needed
+is still open.
+
+### Linux on npm
+
+Publishing the Linux package to npm is paused. Until it resumes, the binaries are
+only on GitHub.
+
+### Audits for more package managers
+
+The audit before install scripts only covers npm. pnpm, Yarn and Bun are refused
+unless you pass `--no-audit`.
+
+### More platforms
+
+- **macOS on Intel**: depends on demand. It needs another runtime bundle
+- **Linux on arm64**: the same, and QEMU needs another machine type
+- **Windows**: look into WSL2 first. A native hypervisor backend is not planned
+  until that has shown what is needed
+
+## Ideas
+
+- AI-assisted review of packages
+- A macOS app with a dashboard and a vault for secrets
+- Integration with editors
+
+## About this list
+
+These are directions and not promises. Feedback on the alpha decides what comes
+first, above all on platforms and on work with real projects.
