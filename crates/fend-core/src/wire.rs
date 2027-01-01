@@ -431,7 +431,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
     let last = input.len() / 4;
-    for (index, chunk) in input.chunks_exact(4).enumerate() {
+    for (index, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
         let pad = match (chunk[2], chunk[3]) {
             (b'=', b'=') => 2,
             (_, b'=') => 1,

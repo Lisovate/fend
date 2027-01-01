@@ -60,11 +60,10 @@ impl Sha256 {
             compress(&mut self.state, &self.block);
             self.block_len = 0;
         }
-        let mut blocks = data.chunks_exact(BLOCK_LEN);
-        for block in &mut blocks {
+        let (blocks, rest) = data.as_chunks::<BLOCK_LEN>();
+        for block in blocks {
             compress(&mut self.state, block);
         }
-        let rest = blocks.remainder();
         self.block[..rest.len()].copy_from_slice(rest);
         self.block_len = rest.len();
     }
@@ -80,17 +79,17 @@ impl Sha256 {
         debug_assert_eq!(self.block_len, 0);
 
         let mut digest = [0u8; DIGEST_LEN];
-        for (out, word) in digest.chunks_exact_mut(4).zip(self.state) {
-            out.copy_from_slice(&word.to_be_bytes());
+        for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *out = word.to_be_bytes();
         }
         digest
     }
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8]) {
+fn compress(state: &mut [u32; 8], block: &[u8; BLOCK_LEN]) {
     let mut w = [0u32; 64];
-    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
