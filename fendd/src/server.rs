@@ -25,12 +25,21 @@ impl ConnectionLimit {
     }
 
     fn try_acquire(&'static self) -> Option<ConnectionGuard> {
-        self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < self.max).then_some(active + 1)
-            })
-            .ok()
-            .map(|_| ConnectionGuard(self))
+        let mut active = self.active.load(Ordering::Acquire);
+        loop {
+            if active >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ConnectionGuard(self)),
+                Err(actual) => active = actual,
+            }
+        }
     }
 }
 

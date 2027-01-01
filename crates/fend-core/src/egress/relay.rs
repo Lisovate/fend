@@ -17,8 +17,10 @@ pub(super) type Socket = UnixStream;
 
 const BUFFER_LEN: usize = 32 * 1024;
 
-/// How often a blocked read checks [`HALF_CLOSED_LIMIT`].
-const TICK: Duration = Duration::from_secs(30);
+/// How often a blocked read wakes to check [`HALF_CLOSED_LIMIT`] and re-check
+/// peer state (also bounds any missed wakeup during concurrent shutdown on
+/// platforms like macOS).
+const TICK: Duration = Duration::from_secs(1);
 
 /// How long a connection may stay silent once one side has finished sending.
 /// A peer that is gone looks the same as one that only stopped sending, so
@@ -92,7 +94,9 @@ pub(super) fn relay(
         let _ = half_closed.set(Instant::now());
         match result {
             Ok(()) => {
-                let _ = to.shutdown(Shutdown::Write);
+                if to.shutdown(Shutdown::Write).is_err() {
+                    disconnect(client, upstream);
+                }
             }
             Err(_) => disconnect(client, upstream),
         }
